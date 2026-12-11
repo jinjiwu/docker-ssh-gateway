@@ -17,7 +17,10 @@ HOST_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 
 
 def parser() -> argparse.ArgumentParser:
-    cli = argparse.ArgumentParser(prog=COMMAND, description="SSH access to authorized Docker containers")
+    cli = argparse.ArgumentParser(
+        prog=COMMAND, description="SSH access to authorized Docker containers",
+        epilog="Without arguments in a non-interactive host SSH session, run stdio --direct.",
+    )
     commands = cli.add_subparsers(dest="command", required=True)
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--listen", help="bind address (default: 127.0.0.1)")
@@ -103,7 +106,10 @@ def systemd_unit(settings: Settings) -> str:
 
 
 def main() -> int:
-    args = parser().parse_args()
+    argv = sys.argv[1:]
+    if not argv and os.environ.get("SSH_CONNECTION") and not sys.stdin.isatty() and not sys.stdout.isatty():
+        argv = ["stdio", "--direct"]
+    args = parser().parse_args(argv)
     if sys.platform != "linux":
         print(f"{COMMAND}: run the gateway tool on the Linux Docker host", file=sys.stderr)
         return 1

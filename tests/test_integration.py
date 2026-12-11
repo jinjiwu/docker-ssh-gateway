@@ -57,6 +57,15 @@ async def run(*args, data=b""):
 
 
 class ConfigTests(unittest.TestCase):
+    def test_no_arguments_outside_ssh_still_requires_subcommand(self):
+        executable = Path(sys.executable).with_name("docker-ssh-gateway")
+        env = os.environ.copy()
+        env.pop("SSH_CONNECTION", None)
+        result = subprocess.run([executable], env=env, stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"the following arguments are required: command", result.stderr)
+
     def test_key_file_fails_closed_and_host_key_is_persistent(self):
         with tempfile.TemporaryDirectory() as temp:
             host_key = Path(temp) / "host_ed25519"
@@ -349,12 +358,27 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         await self.check_stdio_login(self.gateway.host_key, ["--direct", "--host-key", str(self.host_key)], env_command)
         self.assertEqual(list(isolated_home.iterdir()), [])
 
-    async def check_stdio_login(self, inner_host_key, args, env_command=()):
-        executable = str(Path(sys.executable).with_name("docker-ssh-gateway"))
+    async def test_bare_command_through_authenticated_host_ssh(self):
+        await self.gateway.close(self.listener)
+        self.listener = None
+        home = self.path / "bare-home"
+        config_dir = home / ".config" / "docker-ssh-gateway"
+        host_key = read_host_key(config_dir / "host_ed25519", create=True)
+        path = str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", "")
+        env_command = ["env", f"HOME={home}", f"XDG_CONFIG_HOME={home / '.config'}", f"PATH={path}",
+                       "SSH_CONNECTION=127.0.0.1 40000 127.0.0.1 22"]
+        await self.check_stdio_login(host_key, [], env_command, bare=True)
+        self.assertEqual({file.name for file in config_dir.iterdir()}, {"host_ed25519"})
+        self.assertFalse((home / ".local" / "state" / "docker-ssh-gateway").exists())
+
+    async def check_stdio_login(self, inner_host_key, args, env_command=(), *, bare=False):
+        executable = "docker-ssh-gateway" if bare else str(Path(sys.executable).with_name("docker-ssh-gateway"))
+        host_command = "docker-ssh-gateway" if bare else "fixture-stdio"
+        command = [executable] if bare else [executable, "stdio", *args]
 
         async def host_exec(process):
-            if process.command == "fixture-stdio":
-                status = await pipe_session(process, [*env_command, executable, "stdio", *args])
+            if process.command == host_command:
+                status = await pipe_session(process, [*env_command, *command])
                 process.exit(status)
             else:
                 process.exit(1)
@@ -371,7 +395,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 f"    User fixture\n    IdentityFile {self.key_file}\n    IdentitiesOnly yes\n"
                 f"    UserKnownHostsFile {self.known_hosts}\n    StrictHostKeyChecking yes\n    BatchMode yes\n"
             )
-            proxy = shlex.join(["ssh", "-F", str(host_config), "-T", "fixture-host", "fixture-stdio"])
+            proxy = shlex.join(["ssh", "-F", str(host_config), "-T", "fixture-host", host_command])
             payload = bytes(range(256)) * 4096
             result = await run("ssh", "-F", "/dev/null", "-T", "-o", f"ProxyCommand={proxy}",
                                "-o", "HostKeyAlias=private-key", "-o", "PubkeyAuthentication=no",
