@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import ipaddress
 import os
 import re
@@ -6,8 +8,10 @@ import tempfile
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-import asyncssh
+if TYPE_CHECKING:
+    import asyncssh
 
 
 DEFAULT_USER = "@default"
@@ -105,6 +109,8 @@ def read_routes(path: Path) -> dict[str, Route]:
 
 
 def read_public_keys(path: Path) -> frozenset[bytes]:
+    import asyncssh
+
     keys = set()
     for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         line = line.strip()
@@ -127,6 +133,8 @@ def read_public_keys(path: Path) -> frozenset[bytes]:
 
 
 def read_host_key(path: Path, *, create: bool = False) -> asyncssh.SSHKey:
+    import asyncssh
+
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
         fd = os.open(path, flags)

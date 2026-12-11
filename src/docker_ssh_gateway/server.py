@@ -1,12 +1,16 @@
 import asyncio
 import logging
 import signal
+import socket
+from contextlib import nullcontext
+from pathlib import Path
 
 import asyncssh
 
 from .bridge import pipe_session, pty_session
-from .config import CONTAINER_NAME, TERMINAL_TYPE, Route, Settings, read_host_key, read_public_keys, read_routes
+from .config import CONTAINER_NAME, TERMINAL_TYPE, ConfigError, Route, Settings, read_host_key, read_public_keys, read_routes
 from .docker import Docker, DockerError, find_docker
+from .local import private_listener, same_user_peer
 
 
 LOG = logging.getLogger(__name__)
@@ -48,25 +52,31 @@ class GatewayClient(asyncssh.SSHServer):
     def __init__(self, gateway):
         self.gateway = gateway
         self.channels = set()
+        self.trusted_peer = False
 
     def connection_made(self, conn):
         self.connection = conn
         if self.gateway.closing or len(self.gateway.connections) >= MAX_CONNECTIONS:
             conn.abort()
             return
+        if self.gateway.unix_socket is not None:
+            self.trusted_peer = same_user_peer(conn.get_extra_info("socket"))
+            if not self.trusted_peer:
+                conn.abort()
+                return
         self.gateway.connections.add(conn)
 
     def connection_lost(self, exc):
         self.gateway.connections.discard(self.connection)
 
     def begin_auth(self, username):
-        return True
+        return not self.trusted_peer
 
     def public_key_auth_supported(self):
-        return True
+        return self.gateway.keys is not None
 
     def validate_public_key(self, username, key):
-        return key.public_data in self.gateway.keys
+        return self.gateway.keys is not None and key.public_data in self.gateway.keys
 
     def session_requested(self):
         if (self.gateway.closing or len(self.channels) >= MAX_CHANNELS_PER_CONNECTION
@@ -79,10 +89,13 @@ class GatewayClient(asyncssh.SSHServer):
 
 
 class Gateway:
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, unix_socket: socket.socket | None = None):
+        if unix_socket is not None and unix_socket.family != socket.AF_UNIX:
+            raise ConfigError("local gateway requires a Unix socket")
         self.settings = settings
+        self.unix_socket = unix_socket
         self.routes = read_routes(settings.routes) if settings.routes is not None else None
-        self.keys = read_public_keys(settings.authorized_keys)
+        self.keys = read_public_keys(settings.authorized_keys) if unix_socket is None else None
         self.host_key = read_host_key(settings.host_key, create=True)
         self.docker = Docker(find_docker(settings.docker))
         self.connections = set()
@@ -91,15 +104,17 @@ class Gateway:
         self.closing = False
 
     async def listen(self):
+        endpoint = ({"host": self.settings.listen, "port": self.settings.port}
+                    if self.unix_socket is None else {"sock": self.unix_socket})
         return await asyncssh.listen(
-            self.settings.listen, self.settings.port, config=None,
+            config=None,
             server_factory=lambda: GatewayClient(self), server_host_keys=[self.host_key],
             encoding=None, line_editor=False, accept_env=None, allow_scp=False,
             agent_forwarding=False, x11_forwarding=False, host_based_auth=False,
             gss_host=None, gss_auth=False, gss_kex=False,
-            password_auth=False, kbdint_auth=False, public_key_auth=True,
+            password_auth=False, kbdint_auth=False, public_key_auth=self.keys is not None,
             login_timeout=20, keepalive_interval=30, keepalive_count_max=3,
-            window=256 * 1024,
+            window=256 * 1024, **endpoint,
         )
 
     async def handle_session(self, session: GatewaySession) -> None:
@@ -178,19 +193,20 @@ class Gateway:
         await listener.wait_closed()
 
 
-async def serve(settings: Settings) -> None:
-    gateway = Gateway(settings)
+async def serve(settings: Settings, unix_path: Path | None = None) -> None:
     stopping = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stopping.set)
 
-    listener = await gateway.listen()
-    LOG.info("listening on %s port %d with host key %s",
-             settings.listen, listener.get_port(), gateway.host_key.get_fingerprint())
-    if gateway.routes is None:
-        LOG.info("no route file: accepted keys may use the default user of any running container")
-    try:
-        await stopping.wait()
-    finally:
-        await gateway.close(listener)
+    with (private_listener(unix_path) if unix_path is not None else nullcontext()) as unix_socket:
+        gateway = Gateway(settings, unix_socket)
+        listener = await gateway.listen()
+        address = str(unix_path) if unix_path is not None else f"{settings.listen} port {listener.get_port()}"
+        LOG.info("listening on %s with host key %s", address, gateway.host_key.get_fingerprint())
+        if gateway.routes is None:
+            LOG.info("no route file: authorized connections may use the default user of any running container")
+        try:
+            await stopping.wait()
+        finally:
+            await gateway.close(listener)

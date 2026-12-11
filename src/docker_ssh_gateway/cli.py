@@ -5,8 +5,7 @@ import logging
 import os
 import re
 import sys
-
-import asyncssh
+from pathlib import Path
 
 from .config import ConfigError, Settings, read_host_key, read_routes
 from .docker import Docker, DockerError, find_docker
@@ -27,7 +26,11 @@ def parser() -> argparse.ArgumentParser:
     common.add_argument("--routes", help="optional TOML file restricting container/user routes")
     common.add_argument("--shell", help="auto (bash then sh), or an absolute container shell path")
     common.add_argument("--docker", help="Docker CLI name or path")
-    commands.add_parser("serve", parents=[common], help="run in the foreground")
+    serve = commands.add_parser("serve", parents=[common], help="run in the foreground")
+    serve.add_argument("--unix", action="store_true", help="accept only same-user Unix socket connections")
+    serve.add_argument("--socket", type=Path, help="override the private Unix socket path")
+    stdio = commands.add_parser("stdio", help="relay a host SSH session to the private Unix socket")
+    stdio.add_argument("--socket", type=Path, help="override the private Unix socket path")
     commands.add_parser("fingerprint", parents=[common], help="print the existing gateway host key fingerprint")
     commands.add_parser("systemd-unit", parents=[common], help="print a systemd user service unit")
     config = commands.add_parser("ssh-config", parents=[common], help="print OpenSSH client configuration")
@@ -102,20 +105,34 @@ def main() -> int:
         print(f"{COMMAND}: run the gateway tool on the Linux Docker host", file=sys.stderr)
         return 1
     try:
+        if args.command == "stdio":
+            from .local import default_socket_path, relay_stdio
+
+            relay_stdio(args.socket.expanduser().absolute() if args.socket else default_socket_path())
+            return 0
         settings = Settings.from_args(args)
         if args.command == "serve":
+            from .local import default_socket_path
             from .server import serve
+
+            if args.socket is not None and not args.unix:
+                raise ConfigError("--socket requires --unix")
+            if args.unix and (args.listen is not None or args.port is not None):
+                raise ConfigError("--unix cannot be combined with --listen or --port")
+            unix_path = None
+            if args.unix:
+                unix_path = args.socket.expanduser().absolute() if args.socket else default_socket_path()
 
             logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
             logging.getLogger("asyncssh").setLevel(logging.WARNING)
-            asyncio.run(serve(settings))
+            asyncio.run(serve(settings, unix_path))
         elif args.command == "fingerprint":
             print(read_host_key(settings.host_key).get_fingerprint())
         elif args.command == "systemd-unit":
             print(systemd_unit(settings))
         elif args.command == "ssh-config":
             print(asyncio.run(ssh_config(settings, args)))
-    except (OSError, ValueError, DockerError, asyncssh.KeyImportError) as exc:
+    except (OSError, ValueError, DockerError) as exc:
         print(f"{COMMAND}: {exc}", file=sys.stderr)
         return 1
     return 0

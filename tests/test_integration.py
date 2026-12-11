@@ -4,7 +4,9 @@ import os
 import secrets
 import shlex
 import shutil
+import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -14,8 +16,10 @@ from unittest.mock import patch
 
 import asyncssh
 
+from docker_ssh_gateway.bridge import pipe_session
 from docker_ssh_gateway.cli import ssh_config
 from docker_ssh_gateway.config import ConfigError, Settings, read_host_key, read_public_keys, read_routes
+from docker_ssh_gateway.local import private_listener, same_user_peer
 from docker_ssh_gateway.server import Gateway
 
 
@@ -109,6 +113,36 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(Settings.from_args(cli_args).routes, default_path)
             with self.assertRaises(ConfigError):
                 Gateway(Settings.from_args(cli_args))
+
+    def test_local_listener_requires_private_directory_and_cleans_up(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp) / "private"
+            directory.mkdir()
+            directory.chmod(0o755)
+            path = directory / "ssh.sock"
+            with self.assertRaises(PermissionError):
+                with private_listener(path):
+                    self.fail("insecure socket directory was accepted")
+            directory.chmod(0o700)
+
+            with private_listener(path) as listener:
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                with self.assertRaises(OSError):
+                    with private_listener(path):
+                        self.fail("opened a second listener at the same path")
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+                    peer.connect(str(path))
+                    connected, _ = listener.accept()
+                    with connected:
+                        self.assertTrue(same_user_peer(connected))
+                        with patch("docker_ssh_gateway.local.os.geteuid", return_value=os.geteuid() + 1):
+                            self.assertFalse(same_user_peer(connected))
+            self.assertFalse(path.exists())
+
+    def test_local_gateway_rejects_tcp_socket(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            with self.assertRaises(ConfigError):
+                Gateway(Settings.from_args(argparse.Namespace()), sock)
 
 
 @unittest.skipUnless(shutil.which("docker") and shutil.which("ssh"), "requires Docker and OpenSSH")
@@ -290,6 +324,46 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                               f"    UserKnownHostsFile {self.known_hosts}\n    StrictHostKeyChecking yes\n    BatchMode yes\n")
             result = await run("ssh", "-F", str(config), f"jumped-{self.target}", "echo jumped")
             self.assertEqual((result.status, result.stdout), (0, b"jumped\n"), result.stderr)
+
+    async def test_private_socket_through_authenticated_host_ssh(self):
+        path = self.path / "private" / "ssh.sock"
+        executable = str(Path(sys.executable).with_name("docker-ssh-gateway"))
+        settings = replace(self.settings, authorized_keys=self.path / "unused-key-file", routes=None)
+
+        async def host_exec(process):
+            if process.command == "fixture-stdio":
+                status = await pipe_session(process, [executable, "stdio", "--socket", str(path)])
+                process.exit(status)
+            else:
+                process.exit(1)
+
+        with private_listener(path) as sock:
+            local = Gateway(settings, sock)
+            listener = await local.listen()
+            try:
+                host_key = asyncssh.generate_private_key("ssh-ed25519")
+                async with await asyncssh.listen("127.0.0.1", 0, server_host_keys=[host_key],
+                                                 authorized_client_keys=str(self.keys), config=None,
+                                                 process_factory=host_exec, encoding=None) as host:
+                    self.known_hosts.write_bytes(f"[127.0.0.1]:{host.get_port()} ".encode()
+                                                 + host_key.export_public_key()
+                                                 + b"private-key " + local.host_key.export_public_key())
+                    host_config = self.path / "host_config"
+                    host_config.write_text(
+                        f"Host fixture-host\n    HostName 127.0.0.1\n    Port {host.get_port()}\n"
+                        f"    User fixture\n    IdentityFile {self.key_file}\n    IdentitiesOnly yes\n"
+                        f"    UserKnownHostsFile {self.known_hosts}\n    StrictHostKeyChecking yes\n    BatchMode yes\n"
+                    )
+                    proxy = shlex.join(["ssh", "-F", str(host_config), "-T", "fixture-host", "fixture-stdio"])
+                    payload = bytes(range(256)) * 4096
+                    result = await run("ssh", "-F", "/dev/null", "-T", "-o", f"ProxyCommand={proxy}",
+                                       "-o", "HostKeyAlias=private-key", "-o", "PubkeyAuthentication=no",
+                                       "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                                       "-o", f"UserKnownHostsFile={self.known_hosts}",
+                                       f"{self.unlisted}@private-gateway", "id -u; cat; exit 37", data=payload)
+                    self.assertEqual((result.status, result.stdout, result.stderr), (37, b"65534\n" + payload, b""))
+            finally:
+                await local.close(listener)
 
     @unittest.skipUnless(shutil.which("rsync"), "requires rsync")
     async def test_rsync_transfer(self):

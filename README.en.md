@@ -4,7 +4,7 @@
 
 Use OpenSSH to open a shell or run commands in an authorized, running Docker container. The gateway runs on the Linux host and starts each session with `docker exec`. Container images stay as they are, with no in-container SSH server required.
 
-This tool is for a single operator or a group with the same trust level. Without a route file, each accepted key can enter any running container as its configured Docker user, which is commonly root. Use a route file to limit access to specific containers and users. The host service account needs access to the chosen Docker daemon. A conventional Docker group grants root-level access to the host. Review the privileges, mounts, and Docker socket access of each reachable container.
+This tool is for a single operator or a group with the same trust level. Without a route file, an authorized connection can enter any running container as its configured Docker user, which is commonly root. Use a route file to limit access to specific containers and users. The host service account needs access to the chosen Docker daemon. A conventional Docker group grants root-level access to the host. Review the privileges, mounts, and Docker socket access of each reachable container.
 
 ## Run on the Docker host
 
@@ -16,6 +16,31 @@ uv tool install git+https://github.com/jinjiwu/docker-ssh-gateway.git
 
 From a checkout, run `uv tool install .`. If the installed command is outside `PATH`, use `uv tool update-shell` and open a new shell. Pin to a reviewed Git revision with a `@<commit-or-tag>` suffix when deploying a specific version.
 
+### Use the existing host SSH login
+
+With `serve --unix`, the host's OpenSSH server authenticates the user. The gateway listens on a private Unix socket and checks the Linux user ID of each connecting process. Run the gateway under the same host account as the host's SSH alias.
+
+```sh
+tmux new-session -s docker-ssh-gateway 'docker-ssh-gateway serve --unix'
+```
+
+Assuming you can already connect with `ssh my-server`, add a container alias to your local `~/.ssh/config`. Replace `devbox` with the target container name and the executable path with the result of `command -v docker-ssh-gateway` on the host.
+
+```sshconfig
+Host devbox
+    User devbox
+    HostKeyAlias my-server-docker-gateway
+    ProxyCommand ssh -T my-server /home/alex/.local/bin/docker-ssh-gateway stdio
+```
+
+Run `ssh devbox` to connect. This mode needs no gateway `authorized_keys` file. The client still verifies the gateway's host key, whose fingerprint is available with `docker-ssh-gateway fingerprint` on the host. The default socket is `~/.local/state/docker-ssh-gateway/ssh.sock`. To override it, give `serve --unix` and `stdio` the same absolute `--socket` path in a private directory owned by the current host user.
+
+The gateway runs in the foreground inside tmux. Press `Ctrl+b`, then `d`, to detach. Use `tmux attach-session -t docker-ssh-gateway` to return to its output. Press `Ctrl+c` in the gateway pane to stop it.
+
+### TCP listener with separate key authentication
+
+Use `serve` for ProxyJump or direct TCP access and install the public keys allowed to log into the gateway.
+
 ```sh
 config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/docker-ssh-gateway"
 install -d -m 700 "$config_dir"
@@ -24,11 +49,9 @@ install -m 600 /path/to/client.pub "$config_dir/authorized_keys"
 tmux new-session -s docker-ssh-gateway 'docker-ssh-gateway serve'
 ```
 
-The gateway runs in the foreground inside tmux. Press `Ctrl+b`, then `d`, to detach. Use `tmux attach-session -t docker-ssh-gateway` to return to its output. Press `Ctrl+c` in the gateway pane to stop it.
-
 Use the container name as the SSH login. For example, `devbox` enters the `devbox` container as its configured Docker user. Names are matched exactly. The gateway looks up the current container ID for each session and uses that ID for `docker exec`.
 
-The gateway reads its own option-free OpenSSH public key file. Put each authorized `.pub` key on its own line. A missing file, a malformed line, or an empty key list stops startup. Restart the gateway to apply key or route changes. On first startup it creates a private Ed25519 host key with mode `0600`. Back it up if you need to preserve the gateway's identity across host migrations.
+For the TCP listener, put each option-free OpenSSH public key on its own line. A missing file, a malformed line, or an empty key list stops startup. Restart the gateway to apply key or route changes. Either mode creates a private Ed25519 host key with mode `0600` on first startup. Back it up if you need to preserve the gateway's identity across host migrations.
 
 ### Optional container and user allowlist
 
@@ -44,7 +67,7 @@ EOF
 
 `@default` grants the bare container-name login, and an explicit user grants a `user+container` login such as `developer+devbox` or `1000+worker`. Explicit user selection requires a route file. The gateway uses the default path when the file exists. Set `--routes` or `DSG_ROUTES` to require a particular file. An invalid route file or a missing explicitly configured file stops startup.
 
-## Connect with OpenSSH
+## Connect to the TCP listener with OpenSSH
 
 For loopback access, keep the existing SSH alias for the Docker host and let that account forward TCP to the exact gateway address and port. For example, with an existing `my-server` alias:
 
@@ -85,7 +108,7 @@ Command-line options take precedence over environment variables, then defaults. 
 - A PTY session carries `TERM`, terminal size changes, and terminal input such as Ctrl+C. As with a regular TTY, it combines process stdout and stderr. Terminal capability data and programs such as tmux must be present in the container.
 - A non-PTY session preserves binary streams and separates stdout and stderr. Client stdin EOF closes only the input pipe, allowing output and the command exit status to arrive afterward. Keep `rsync` sessions non-PTY and keep shell startup output off stdout.
 - The gateway closes and reaps the host-side Docker CLI processes on disconnect and shutdown. Container-side process lifetime depends on Docker and the command. Detached work such as a tmux server can outlive a session. Silent network failures are detected by SSH keepalives.
-- SSH password login, SSH forwarding, and subsystems including SFTP are rejected. Modern `scp` uses SFTP by default. Use `rsync` over the exec channel where both endpoints have it. A VPN or jump host does not replace gateway public-key authentication.
+- SSH password login, SSH forwarding, and subsystems including SFTP are rejected. Modern `scp` uses SFTP by default. Use `rsync` over the exec channel where both endpoints have it. The TCP listener still requires its own public-key authentication when reached through a VPN or jump host.
 
 ## Development and verification
 

@@ -4,7 +4,7 @@
 
 用 OpenSSH 登录正在运行的 Docker 容器，或在容器内执行命令。网关运行在 Linux 宿主机上，通过 `docker exec` 启动每个会话。容器镜像无需改动，容器内也无需运行 `sshd`。
 
-适合单人或同一信任域内的开发环境。省略路由文件时，每把获准公钥都能以容器配置的默认用户进入任意运行中的容器，默认用户可能是 `root`。可以通过路由文件收窄访问范围。运行网关的宿主机账号需要能够访问 Docker，传统 Docker 的 `docker` 用户组具有宿主机 root 级权限。
+适合单人或同一信任域内的开发环境。省略路由文件时，获准的连接可以以容器配置的默认用户进入任意运行中的容器，默认用户可能是 `root`。可以通过路由文件收窄访问范围。运行网关的宿主机账号需要能够访问 Docker，传统 Docker 的 `docker` 用户组具有宿主机 root 级权限。
 
 ## 在宿主机安装并运行
 
@@ -16,6 +16,31 @@ uv tool install git+https://github.com/jinjiwu/docker-ssh-gateway.git
 
 从源码目录安装时，运行 `uv tool install .`。如果安装后的命令还不在 `PATH` 中，运行 `uv tool update-shell` 后重新打开登录 shell。
 
+### 复用宿主机 SSH 登录
+
+使用 `serve --unix` 时，宿主机 OpenSSH 负责用户认证。网关监听私有 Unix socket，并检查连接进程的 Linux 用户身份。运行网关的宿主机账号与下方 SSH 别名使用的账号需要一致。
+
+```sh
+tmux new-session -s docker-ssh-gateway 'docker-ssh-gateway serve --unix'
+```
+
+假设本机已有 `Host my-server`，在本机的 `~/.ssh/config` 添加容器别名。将 `devbox` 换成实际容器名，将示例程序路径换成宿主机上 `command -v docker-ssh-gateway` 的输出。
+
+```sshconfig
+Host devbox
+    User devbox
+    HostKeyAlias my-server-docker-gateway
+    ProxyCommand ssh -T my-server /home/alex/.local/bin/docker-ssh-gateway stdio
+```
+
+执行 `ssh devbox` 即可登录。网关在这个模式下无需配置 `authorized_keys`。客户端仍会验证网关的主机指纹，可在宿主机用 `docker-ssh-gateway fingerprint` 查看。默认 socket 路径是 `~/.local/state/docker-ssh-gateway/ssh.sock`。如需指定路径，让 `serve --unix` 和 `stdio` 使用同一个绝对 `--socket` 路径，且目录由当前宿主机账号独占。
+
+网关在 tmux 窗格里前台运行。依次按 `Ctrl+b` 和 `d` 可离开会话，用 `tmux attach-session -t docker-ssh-gateway` 回去查看输出。在网关窗格内按 `Ctrl+c` 停止程序。
+
+### TCP 监听与独立公钥认证
+
+使用 `ProxyJump` 或内网直连时，启动 `docker-ssh-gateway serve`，并给网关配置自己的公钥文件。
+
 ```sh
 config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/docker-ssh-gateway"
 install -d -m 700 "$config_dir"
@@ -24,11 +49,9 @@ install -m 600 /path/to/client.pub "$config_dir/authorized_keys"
 tmux new-session -s docker-ssh-gateway 'docker-ssh-gateway serve'
 ```
 
-网关在 tmux 窗格里前台运行。依次按 `Ctrl+b` 和 `d` 可离开会话，用 `tmux attach-session -t docker-ssh-gateway` 回去查看输出。在网关窗格内按 `Ctrl+c` 停止程序。
+TCP 模式的 `authorized_keys` 每行放一把不带选项的 OpenSSH 公钥。文件缺失、为空或格式错误时，网关会拒绝启动。两种模式首次启动时都会生成权限为 `0600` 的持久化 Ed25519 主机私钥。更新公钥或路由后，重启网关使配置生效。
 
-网关使用独立的 `authorized_keys`，每行放一把不带选项的 OpenSSH 公钥。文件缺失、为空或格式错误时，网关会拒绝启动。首次启动会生成权限为 `0600` 的持久化 Ed25519 主机私钥。更新公钥或路由后，重启网关使配置生效。
-
-## 配置 OpenSSH 客户端
+## TCP 模式的 OpenSSH 客户端配置
 
 默认只在宿主机的 `127.0.0.1:2222` 监听。假设本机已有 `my-server` 这个 SSH 跳板别名，且该账号允许转发到网关端口，可以在宿主机生成配置，再复制到本机的 `~/.ssh/config`。把具体的 `Host` 段放在 `Host *` 等通配规则之前。
 
@@ -81,7 +104,7 @@ worker = ["1000"]
 - 交互终端传递 `TERM`、窗口尺寸变化和 Ctrl+C。PTY 会合并进程的标准输出和标准错误。
 - 无 PTY 的会话按字节转发，保留独立的标准输出和标准错误。客户端结束标准输入后仍能接收命令输出和退出码。`rsync` 使用这种会话。
 - 断线或停机时，网关会回收宿主机侧的 Docker CLI 进程。容器内的命令可能在会话结束后继续运行。
-- 网关只接受公钥登录和 Shell/远程命令会话。SSH 转发和 SFTP 子系统会被拒绝。现代 `scp` 默认使用 SFTP，文件同步可使用 `rsync`。
+- 网关只接受 Shell 和远程命令会话。SSH 转发和 SFTP 子系统会被拒绝。现代 `scp` 默认使用 SFTP，文件同步可使用 `rsync`。
 
 ## 开发与验证
 
