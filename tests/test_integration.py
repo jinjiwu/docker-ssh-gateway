@@ -8,8 +8,9 @@ import subprocess
 import tempfile
 import time
 import unittest
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from unittest.mock import patch
 
 import asyncssh
 
@@ -87,6 +88,28 @@ class ConfigTests(unittest.TestCase):
             with self.assertRaises(ConfigError):
                 read_routes(path)
 
+    def test_route_file_discovery_requires_files_explicitly_selected(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {"XDG_CONFIG_HOME": temp}, clear=True):
+            cli_args = argparse.Namespace()
+            self.assertIsNone(Settings.from_args(cli_args).routes)
+
+            explicit = Path(temp) / "explicit.toml"
+            with self.assertRaises(FileNotFoundError):
+                Gateway(Settings.from_args(argparse.Namespace(routes=str(explicit))))
+            with patch.dict(os.environ, {"DSG_ROUTES": str(explicit)}):
+                with self.assertRaises(FileNotFoundError):
+                    Gateway(Settings.from_args(cli_args))
+
+            default_path = Path(temp) / "docker-ssh-gateway" / "routes.toml"
+            default_path.parent.mkdir()
+            default_path.symlink_to(explicit)
+            with self.assertRaises(FileNotFoundError):
+                Gateway(Settings.from_args(cli_args))
+            explicit.write_text("[routes]\n")
+            self.assertEqual(Settings.from_args(cli_args).routes, default_path)
+            with self.assertRaises(ConfigError):
+                Gateway(Settings.from_args(cli_args))
+
 
 @unittest.skipUnless(shutil.which("docker") and shutil.which("ssh"), "requires Docker and OpenSSH")
 class GatewayTests(unittest.IsolatedAsyncioTestCase):
@@ -96,9 +119,10 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         cls.target = f"{prefix}-dev"
         cls.stopped = f"{prefix}-stopped"
         cls.unlisted = f"{prefix}-private"
-        for name in (cls.target, cls.unlisted):
-            cls.addClassCleanup(cleanup_container, name)
-            docker("run", "--rm", "-d", "--name", name, "alpine:3.22", "sleep", "3600")
+        cls.addClassCleanup(cleanup_container, cls.target)
+        docker("run", "--rm", "-d", "--name", cls.target, "alpine:3.22", "sleep", "3600")
+        cls.addClassCleanup(cleanup_container, cls.unlisted)
+        docker("run", "--rm", "-d", "--user=65534", "--name", cls.unlisted, "alpine:3.22", "sleep", "3600")
         cls.addClassCleanup(cleanup_container, cls.stopped)
         docker("create", "--name", cls.stopped, "alpine:3.22", "true")
         if shutil.which("rsync"):
@@ -117,6 +141,10 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.routes = self.path / "routes.toml"
         self.routes.write_text(f'[routes]\n{self.target} = ["@default", "65534"]\n{self.stopped} = ["@default"]\n')
         self.settings = Settings("127.0.0.1", 0, self.host_key, self.keys, self.routes, "auto", "docker")
+        self.listener = None
+        await self.start_gateway()
+
+    async def start_gateway(self):
         self.gateway = Gateway(self.settings)
         self.listener = await self.gateway.listen()
         self.port = self.listener.get_port()
@@ -149,6 +177,32 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         denied = await run(*self.ssh_args(), f"root+{self.target}@127.0.0.1", "id")
         self.assertEqual(denied.status, 1)
         self.assertIn(b"route not authorized", denied.stderr)
+
+    async def test_without_route_file_uses_each_containers_default_user(self):
+        await self.gateway.close(self.listener)
+        self.listener = None
+        self.settings = replace(self.settings, routes=None)
+        await self.start_gateway()
+
+        for container, uid in ((self.target, b"0\n"), (self.unlisted, b"65534\n")):
+            result = await run(*self.ssh_args(), f"{container}@127.0.0.1", "id -u")
+            self.assertEqual((result.status, result.stdout, result.stderr), (0, uid, b""))
+        denied_user = await run(*self.ssh_args(), f"root+{self.unlisted}@127.0.0.1", "id -u")
+        self.assertEqual(denied_user.status, 1)
+        self.assertIn(b"route not authorized", denied_user.stderr)
+        wrong_key = self.path / "incorrect"
+        write_key(wrong_key, asyncssh.generate_private_key("ssh-ed25519"))
+        denied_key = await run(*self.ssh_args(wrong_key), f"{self.unlisted}@127.0.0.1", "id -u")
+        self.assertEqual(denied_key.status, 255, denied_key.stderr)
+        self.assertIn(b"Permission denied", denied_key.stderr)
+
+        args = argparse.Namespace(alias="containers", host_key_alias=None, jump=None, hostname=None, running=False)
+        generic = await ssh_config(self.settings, args)
+        self.assertEqual(generic.splitlines()[0], "Host containers")
+        args.running = True
+        with_shortcuts = await ssh_config(self.settings, args)
+        self.assertIn(f"\n    User {self.unlisted}\n", with_shortcuts + "\n")
+        self.assertNotIn(self.stopped, with_shortcuts)
 
     async def test_stopped_route_lists_only_authorized_running_containers(self):
         result = await run(*self.ssh_args(), f"{self.stopped}@127.0.0.1", "id")

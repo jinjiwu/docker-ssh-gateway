@@ -2,7 +2,7 @@
 
 Use OpenSSH to open a shell or run commands in an authorized, running Docker container. The gateway runs on the Linux host and starts each session with `docker exec`. Container images stay as they are, with no in-container SSH server required.
 
-This tool is for a single operator or a group with the same trust level. All accepted keys share the configured routes. The host service account needs access to the chosen Docker daemon. A conventional Docker group grants root-level access to the host. Review the privileges, mounts, and Docker socket access of each container you allow. In particular, `@default` follows the container's configured user, which is commonly root.
+This tool is for a single operator or a group with the same trust level. Without a route file, each accepted key can enter any running container as its configured Docker user, which is commonly root. Use a route file to limit access to specific containers and users. The host service account needs access to the chosen Docker daemon. A conventional Docker group grants root-level access to the host. Review the privileges, mounts, and Docker socket access of each reachable container.
 
 ## Install and configure the host
 
@@ -19,18 +19,26 @@ config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/docker-ssh-gateway"
 install -d -m 700 "$config_dir"
 # Replace /path/to/client.pub with the public key you want to authorize.
 install -m 600 /path/to/client.pub "$config_dir/authorized_keys"
+docker-ssh-gateway serve
+```
+
+Use the container name as the SSH login. For example, `devbox` enters the `devbox` container as its configured Docker user. Names are matched exactly. The gateway looks up the current container ID for each session and uses that ID for `docker exec`.
+
+The gateway reads its own option-free OpenSSH public key file. Put each authorized `.pub` key on its own line. A missing file, a malformed line, or an empty key list stops startup. Restart the gateway to apply key or route changes. On first startup it creates a private Ed25519 host key with mode `0600`. Back it up if you need to preserve the gateway's identity across host migrations.
+
+### Optional container and user allowlist
+
+Create a `routes.toml` file in the config directory to require an explicit route for each allowed login:
+
+```sh
 cat >"$config_dir/routes.toml" <<'EOF'
 [routes]
 devbox = ["@default", "developer"]
 worker = ["1000"]
 EOF
-
-docker-ssh-gateway serve
 ```
 
-Replace the example routes with actual names and users. Use `devbox` as the SSH login for its configured Docker user, `developer+devbox` for its named user, or `1000+worker` for the explicit UID. A group override is outside the route format. Names are matched exactly. The gateway looks up the current container ID for each session and uses that ID for `docker exec`.
-
-The gateway reads its own option-free OpenSSH public key file. Put each authorized `.pub` key on its own line. A missing file, a malformed line, an empty key list, or a missing or invalid route file stops startup. Restart the gateway to apply key or route changes. On first startup it creates a private Ed25519 host key with mode `0600`. Back it up if you need to preserve the gateway's identity across host migrations.
+`@default` grants the bare container-name login, and an explicit user grants a `user+container` login such as `developer+devbox` or `1000+worker`. Explicit user selection requires a route file. The gateway uses the default path when the file exists. Set `--routes` or `DSG_ROUTES` to require a particular file, including when running through systemd. An invalid route file or a missing explicitly configured file stops startup.
 
 ## Connect with OpenSSH
 
@@ -38,16 +46,17 @@ For loopback access, keep the existing SSH alias for the Docker host and let tha
 
 ```sh
 # Run on the Docker host, then copy the output into your local ~/.ssh/config.
-docker-ssh-gateway ssh-config --alias my-containers --jump my-server
+docker-ssh-gateway ssh-config --alias my-containers --jump my-server --running
 ```
 
-The generated aliases share one `HostKeyAlias` for the gateway. Choose a distinct `--alias` or `--host-key-alias` for each separate gateway. Add `--running` to emit shortcuts only for currently running authorized containers. Place the generated host entries before any broad defaults in your local config. On first connect, compare the presented gateway fingerprint with `docker-ssh-gateway fingerprint` from your trusted host session.
+The generated aliases share one `HostKeyAlias` for the gateway. Choose a distinct `--alias` or `--host-key-alias` for each separate gateway. `--running` emits shortcuts for currently running authorized containers. Without it, shortcuts come from the route file when one is present, and the general entry point works in either mode. Place the generated host entries before any broad defaults in your local config. On first connect, compare the presented gateway fingerprint with `docker-ssh-gateway fingerprint` from your trusted host session.
 
 ```sh
 ssh devbox@my-containers                  # general entry point
-ssh my-containers-developer+devbox        # fixed user and container
+ssh my-containers-devbox                  # fixed container using its default user
 ssh my-containers-devbox 'id; pwd'
-ssh -T 1000+worker@my-containers 'cat' <input.bin >output.bin
+ssh -T devbox@my-containers 'cat' <input.bin >output.bin
+ssh developer+devbox@my-containers        # requires the example allowlist
 rsync -av ./project/ my-containers-devbox:/workspace/project/
 ```
 
@@ -63,7 +72,7 @@ Command-line options take precedence over environment variables, then defaults. 
 | `--port` | `DSG_PORT` | `2222` |
 | `--host-key` | `DSG_HOST_KEY` | `host_ed25519` in the config directory |
 | `--authorized-keys` | `DSG_AUTHORIZED_KEYS` | `authorized_keys` in the config directory |
-| `--routes` | `DSG_ROUTES` | `routes.toml` in the config directory |
+| `--routes` | `DSG_ROUTES` | `routes.toml` in the config directory, when present |
 | `--shell` | `DSG_SHELL` | `auto` (`/bin/bash`, then `/bin/sh` if bash is missing) |
 | `--docker` | `DSG_DOCKER` | `docker` from `PATH` |
 

@@ -5,7 +5,7 @@ import signal
 import asyncssh
 
 from .bridge import pipe_session, pty_session
-from .config import TERMINAL_TYPE, Settings, read_host_key, read_public_keys, read_routes
+from .config import CONTAINER_NAME, TERMINAL_TYPE, Route, Settings, read_host_key, read_public_keys, read_routes
 from .docker import Docker, DockerError, find_docker
 
 
@@ -81,7 +81,7 @@ class GatewayClient(asyncssh.SSHServer):
 class Gateway:
     def __init__(self, settings: Settings):
         self.settings = settings
-        self.routes = read_routes(settings.routes)
+        self.routes = read_routes(settings.routes) if settings.routes is not None else None
         self.keys = read_public_keys(settings.authorized_keys)
         self.host_key = read_host_key(settings.host_key, create=True)
         self.docker = Docker(find_docker(settings.docker))
@@ -131,7 +131,11 @@ class Gateway:
             self.tasks.discard(handler)
 
     async def run_session(self, session: GatewaySession) -> int:
-        route = self.routes.get(session.channel.get_extra_info("username"))
+        login = session.channel.get_extra_info("username", "")
+        if self.routes is None:
+            route = Route(login) if CONTAINER_NAME.fullmatch(login) else None
+        else:
+            route = self.routes.get(login)
         if route is None:
             raise DockerError("route not authorized")
         command = session.command
@@ -142,7 +146,8 @@ class Gateway:
         if state != "running":
             message = f"container {route.container!r} is {state}"
             try:
-                names = await self.docker.running_names({entry.container for entry in self.routes.values()})
+                authorized = None if self.routes is None else {entry.container for entry in self.routes.values()}
+                names = await self.docker.running_names(authorized)
             except DockerError:
                 raise DockerError(message) from None
             raise DockerError(f"{message}; authorized running containers: {', '.join(names) or '(none)'}")
@@ -183,6 +188,8 @@ async def serve(settings: Settings) -> None:
     listener = await gateway.listen()
     LOG.info("listening on %s port %d with host key %s",
              settings.listen, listener.get_port(), gateway.host_key.get_fingerprint())
+    if gateway.routes is None:
+        LOG.info("no route file: accepted keys may use the default user of any running container")
     try:
         await stopping.wait()
     finally:

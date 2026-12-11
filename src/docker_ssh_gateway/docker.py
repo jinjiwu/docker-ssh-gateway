@@ -5,7 +5,7 @@ import shutil
 import signal
 from dataclasses import dataclass
 
-from .config import DEFAULT_USER, ConfigError, Route
+from .config import CONTAINER_NAME, DEFAULT_USER, ConfigError, Route
 
 
 CHUNK_SIZE = 32768
@@ -103,13 +103,14 @@ class Docker:
                 return fields[0], fields[2]
         return None, "missing"
 
-    async def running_names(self, authorized: set[str]) -> list[str]:
+    async def running_names(self, authorized: set[str] | None) -> list[str]:
         status, output, _ = await self.query(
             "container", "ls", "--filter=status=running", "--format={{.Names}}",
         )
         if status:
             raise DockerError("could not list running containers")
-        return sorted(authorized.intersection(output.splitlines()))
+        names = {name for name in output.splitlines() if CONTAINER_NAME.fullmatch(name)}
+        return sorted(names if authorized is None else names & authorized)
 
     def exec_args(self, route: Route, container_id: str, *, terminal: str | None = None,
                   interactive: bool = False) -> list[str]:

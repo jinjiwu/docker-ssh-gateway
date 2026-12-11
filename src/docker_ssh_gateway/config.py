@@ -36,13 +36,13 @@ class Settings:
     port: int
     host_key: Path
     authorized_keys: Path
-    routes: Path
+    routes: Path | None
     shell: str
     docker: str
 
     @classmethod
     def from_args(cls, args):
-        config_dir = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+        config_dir = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config").expanduser()
         config_dir /= "docker-ssh-gateway"
 
         def setting(name, default):
@@ -62,14 +62,25 @@ class Settings:
             raise ConfigError("shell must be 'auto' or an absolute path inside the container")
 
         paths = {}
-        for name, filename in (("host_key", "host_ed25519"), ("authorized_keys", "authorized_keys"),
-                               ("routes", "routes.toml")):
+        for name, filename in (("host_key", "host_ed25519"), ("authorized_keys", "authorized_keys")):
             value = setting(name, config_dir / filename)
             if not value:
                 raise ConfigError(f"{name} path cannot be empty")
             paths[name] = Path(os.path.abspath(Path(value).expanduser()))
 
-        return cls(str(address), port, shell=shell, docker=setting("docker", "docker"), **paths)
+        routes_value = setting("routes", None)
+        if routes_value is None:
+            routes = Path(os.path.abspath(config_dir / "routes.toml"))
+            try:
+                routes.lstat()
+            except FileNotFoundError:
+                routes = None
+        elif not routes_value:
+            raise ConfigError("routes path cannot be empty")
+        else:
+            routes = Path(os.path.abspath(Path(routes_value).expanduser()))
+
+        return cls(str(address), port, routes=routes, shell=shell, docker=setting("docker", "docker"), **paths)
 
 
 def read_routes(path: Path) -> dict[str, Route]:

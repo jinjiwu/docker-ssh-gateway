@@ -24,7 +24,7 @@ def parser() -> argparse.ArgumentParser:
     common.add_argument("--port", help="listen port (default: 2222)")
     common.add_argument("--host-key", help="persistent Ed25519 private key")
     common.add_argument("--authorized-keys", help="gateway public keys, one option-free key per line")
-    common.add_argument("--routes", help="TOML file specifying allowed container/user routes")
+    common.add_argument("--routes", help="optional TOML file restricting container/user routes")
     common.add_argument("--shell", help="auto (bash then sh), or an absolute container shell path")
     common.add_argument("--docker", help="Docker CLI name or path")
     commands.add_parser("serve", parents=[common], help="run in the foreground")
@@ -54,11 +54,14 @@ async def ssh_config(settings: Settings, args) -> str:
         except ValueError as exc:
             raise ConfigError("invalid SSH hostname") from exc
 
-    routes = read_routes(settings.routes)
+    routes = read_routes(settings.routes) if settings.routes is not None else None
     if args.running:
-        running = await Docker(find_docker(settings.docker)).running_names({route.container for route in routes.values()})
-        routes = {login: route for login, route in routes.items() if route.container in running}
-    aliases = {f"{args.alias}-{login}": login for login in sorted(routes)}
+        authorized = None if routes is None else {route.container for route in routes.values()}
+        running = set(await Docker(find_docker(settings.docker)).running_names(authorized))
+        logins = running if routes is None else {login for login, route in routes.items() if route.container in running}
+    else:
+        logins = set(routes or {})
+    aliases = {f"{args.alias}-{login}": login for login in sorted(logins)}
     if args.jump in aliases or args.jump == args.alias:
         raise ConfigError("the jump alias must differ from the generated gateway and container aliases")
 
@@ -83,7 +86,9 @@ def systemd_unit(settings: Settings) -> str:
         raise ConfigError("run systemd-unit from the installed command")
     args = [executable, "serve", "--listen", settings.listen, "--port", settings.port,
             "--host-key", settings.host_key, "--authorized-keys", settings.authorized_keys,
-            "--routes", settings.routes, "--shell", settings.shell, "--docker", find_docker(settings.docker)]
+            "--shell", settings.shell, "--docker", find_docker(settings.docker)]
+    if settings.routes is not None:
+        args.extend(("--routes", settings.routes))
     # The ':' prefix disables systemd environment-variable substitution in ExecStart.
     invocation = ":" + " ".join(quote(arg) for arg in args)
     return ("[Unit]\nDescription=Docker SSH Gateway\n\n[Service]\n"
