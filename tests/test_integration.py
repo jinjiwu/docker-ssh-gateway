@@ -1,0 +1,285 @@
+import argparse
+import asyncio
+import os
+import secrets
+import shlex
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+from dataclasses import dataclass
+from pathlib import Path
+
+import asyncssh
+
+from docker_ssh_gateway.cli import ssh_config
+from docker_ssh_gateway.config import ConfigError, Settings, read_host_key, read_public_keys, read_routes
+from docker_ssh_gateway.server import Gateway
+
+
+def docker(*args):
+    return subprocess.run(("docker", *args), check=True, capture_output=True, timeout=90).stdout.decode().strip()
+
+
+def cleanup_container(name):
+    subprocess.run(("docker", "rm", "--force", name), capture_output=True, timeout=20)
+
+
+def write_key(path, key):
+    path.write_bytes(key.export_private_key())
+    path.chmod(0o600)
+
+
+@dataclass
+class CommandResult:
+    status: int
+    stdout: bytes
+    stderr: bytes
+
+
+async def run(*args, data=b""):
+    process = await asyncio.create_subprocess_exec(
+        *args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(process.communicate(data), 25)
+    except TimeoutError:
+        process.kill()
+        await process.wait()
+        raise
+    return CommandResult(process.returncode, stdout, stderr)
+
+
+class ConfigTests(unittest.TestCase):
+    def test_key_file_fails_closed_and_host_key_is_persistent(self):
+        with tempfile.TemporaryDirectory() as temp:
+            host_key = Path(temp) / "host_ed25519"
+            public_keys = Path(temp) / "authorized_keys"
+            with self.assertRaises(FileNotFoundError):
+                read_public_keys(public_keys)
+            public_keys.write_text("# no keys\n")
+            with self.assertRaises(ConfigError):
+                read_public_keys(public_keys)
+            fingerprint = read_host_key(host_key, create=True).get_fingerprint()
+            self.assertEqual(host_key.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(read_host_key(host_key, create=True).get_fingerprint(), fingerprint)
+            key = asyncssh.generate_private_key("ssh-ed25519")
+            public_keys.write_bytes(key.export_public_key())
+            self.assertEqual(read_public_keys(public_keys), {key.public_data})
+            with public_keys.open("ab") as file:
+                file.write(b'restrict ' + key.export_public_key())
+            with self.assertRaises(ConfigError):
+                read_public_keys(public_keys)
+            host_key.chmod(0o644)
+            with self.assertRaises(ConfigError):
+                read_host_key(host_key, create=True)
+
+    def test_routes_reject_invalid_names_and_include_explicit_users(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "routes.toml"
+            path.write_text('[routes]\ndev = ["@default", "65534"]\n')
+            self.assertEqual(set(read_routes(path)), {"dev", "65534+dev"})
+            path.write_text('[routes]\n"-dev" = ["@default"]\n')
+            with self.assertRaises(ConfigError):
+                read_routes(path)
+            path.write_text('[routes]\ndev = ["root:root"]\n')
+            with self.assertRaises(ConfigError):
+                read_routes(path)
+
+
+@unittest.skipUnless(shutil.which("docker") and shutil.which("ssh"), "requires Docker and OpenSSH")
+class GatewayTests(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        prefix = f"dsg-test-{secrets.token_hex(4)}"
+        cls.target = f"{prefix}-dev"
+        cls.stopped = f"{prefix}-stopped"
+        cls.unlisted = f"{prefix}-private"
+        for name in (cls.target, cls.unlisted):
+            cls.addClassCleanup(cleanup_container, name)
+            docker("run", "--rm", "-d", "--name", name, "alpine:3.22", "sleep", "3600")
+        cls.addClassCleanup(cleanup_container, cls.stopped)
+        docker("create", "--name", cls.stopped, "alpine:3.22", "true")
+        if shutil.which("rsync"):
+            docker("exec", cls.target, "apk", "add", "--no-cache", "rsync")
+
+    async def asyncSetUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name)
+        self.key = asyncssh.generate_private_key("ssh-ed25519")
+        self.key_file = self.path / "identity"
+        write_key(self.key_file, self.key)
+        self.keys = self.path / "authorized_keys"
+        self.keys.write_bytes(self.key.export_public_key())
+        self.host_key = self.path / "host_key"
+        self.routes = self.path / "routes.toml"
+        self.routes.write_text(f'[routes]\n{self.target} = ["@default", "65534"]\n{self.stopped} = ["@default"]\n')
+        self.settings = Settings("127.0.0.1", 0, self.host_key, self.keys, self.routes, "auto", "docker")
+        self.gateway = Gateway(self.settings)
+        self.listener = await self.gateway.listen()
+        self.port = self.listener.get_port()
+        self.known_hosts = self.path / "known_hosts"
+        self.known_hosts.write_bytes(f"[127.0.0.1]:{self.port} ".encode() + self.gateway.host_key.export_public_key())
+
+    async def asyncTearDown(self):
+        if self.listener is not None:
+            await self.gateway.close(self.listener)
+
+    def ssh_args(self, identity=None):
+        return ["ssh", "-F", "/dev/null", "-T", "-p", str(self.port),
+                "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
+                "-o", f"UserKnownHostsFile={self.known_hosts}", "-i", str(identity or self.key_file)]
+
+    async def connect(self):
+        return await asyncssh.connect("127.0.0.1", self.port, config=None, username=self.target,
+                                      client_keys=[self.key], known_hosts=str(self.known_hosts))
+
+    async def test_authentication_and_authorized_identity(self):
+        wrong_key = self.path / "incorrect"
+        write_key(wrong_key, asyncssh.generate_private_key("ssh-ed25519"))
+        denied = await run(*self.ssh_args(wrong_key), f"{self.target}@127.0.0.1", "id")
+        self.assertEqual(denied.status, 255, denied.stderr)
+        self.assertIn(b"Permission denied", denied.stderr)
+
+        for login, uid in ((self.target, b"0\n"), (f"65534+{self.target}", b"65534\n")):
+            result = await run(*self.ssh_args(), f"{login}@127.0.0.1", "id -u")
+            self.assertEqual((result.status, result.stdout, result.stderr), (0, uid, b""))
+        denied = await run(*self.ssh_args(), f"root+{self.target}@127.0.0.1", "id")
+        self.assertEqual(denied.status, 1)
+        self.assertIn(b"route not authorized", denied.stderr)
+
+    async def test_stopped_route_lists_only_authorized_running_containers(self):
+        result = await run(*self.ssh_args(), f"{self.stopped}@127.0.0.1", "id")
+        self.assertEqual(result.status, 1)
+        self.assertEqual(result.stdout, b"")
+        self.assertIn(self.target.encode(), result.stderr)
+        self.assertNotIn(self.unlisted.encode(), result.stderr)
+
+    async def test_binary_input_eof_stderr_and_status(self):
+        payload = bytes(range(256)) * 24576
+        result = await run(*self.ssh_args(), f"{self.target}@127.0.0.1",
+                           "cat; printf ':eof'; printf 'stderr-marker' >&2; exit 37", data=payload)
+        self.assertEqual(result.status, 37, result.stderr)
+        self.assertEqual(result.stderr, b"stderr-marker")
+        self.assertEqual(result.stdout, payload + b":eof")
+
+    async def test_pty_term_resize_and_ctrl_c(self):
+        async with await self.connect() as client:
+            process = await client.create_process(
+                "stty -echo; printf '%s\\n' \"$TERM\"; stty size; while read -r _; do stty size; done",
+                term_type="xterm-256color", term_size=(91, 33), encoding=None,
+            )
+            self.assertEqual((await asyncio.wait_for(process.stdout.readline(), 10)).strip(), b"xterm-256color")
+            self.assertEqual((await asyncio.wait_for(process.stdout.readline(), 3)).strip(), b"33 91")
+            process.change_terminal_size(108, 46)
+            limit = time.monotonic() + 3
+            while True:
+                process.stdin.write(b"size\n")
+                size = (await asyncio.wait_for(process.stdout.readline(), 1)).strip()
+                if size == b"46 108":
+                    break
+                self.assertLess(time.monotonic(), limit, f"PTY remained at {size!r}")
+                await asyncio.sleep(0.05)
+            process.close()
+            await process.wait_closed()
+
+            interruptible = await client.create_process(
+                "trap 'printf interrupted; exit 42' INT; echo ready; while :; do sleep 1; done",
+                term_type="xterm", encoding=None,
+            )
+            self.assertEqual((await asyncio.wait_for(interruptible.stdout.readline(), 8)).strip(), b"ready")
+            interruptible.stdin.write(b"\x03")
+            result = await interruptible.wait(timeout=5)
+            self.assertEqual(result.exit_status, 42, result.stdout)
+            self.assertIn(b"interrupted", result.stdout)
+
+    async def test_interactive_shell_without_remote_command(self):
+        async with await self.connect() as client:
+            shell = await client.create_process(term_type="xterm", encoding=None)
+            shell.stdin.write(b'''printf '\\nINTERACTIVE_OK:%s\\n' "$(id -u)"; exit 19\n''')
+            result = await shell.wait(timeout=8)
+            self.assertEqual(result.exit_status, 19, result.stdout)
+            self.assertIn(b"INTERACTIVE_OK:0", result.stdout)
+
+    async def test_forwarding_and_subsystems_are_rejected(self):
+        async with await self.connect() as client:
+            with self.assertRaises(asyncssh.ChannelOpenError):
+                await client.open_connection("127.0.0.1", self.port)
+            with self.assertRaises(asyncssh.ChannelOpenError):
+                await client.create_process(subsystem="example")
+            with self.assertRaises(asyncssh.ChannelOpenError):
+                await client.start_sftp_client()
+
+    async def test_native_proxy_jump(self):
+        destination = self.port
+
+        class JumpServer(asyncssh.SSHServer):
+            def connection_requested(self, dest_host, dest_port, orig_host, orig_port):
+                return dest_host == "127.0.0.1" and dest_port == destination
+
+        jump_key = asyncssh.generate_private_key("ssh-ed25519")
+        async with await asyncssh.listen("127.0.0.1", 0, server_host_keys=[jump_key],
+                                         server_factory=JumpServer, authorized_client_keys=str(self.keys),
+                                         config=None) as jump:
+            with self.known_hosts.open("ab") as file:
+                file.write(f"[127.0.0.1]:{jump.get_port()} ".encode() + jump_key.export_public_key())
+                file.write(b"jumped-key " + self.gateway.host_key.export_public_key())
+            args = argparse.Namespace(alias="jumped", host_key_alias=None, jump="fixture-jump",
+                                      hostname=None, running=False)
+            settings = Settings("127.0.0.1", self.port, self.host_key, self.keys, self.routes, "auto", "docker")
+            config = self.path / "ssh_config"
+            config.write_text(await ssh_config(settings, args) + f"\n\nHost fixture-jump\n"
+                              f"    HostName 127.0.0.1\n    Port {jump.get_port()}\n    User fixture\n\n"
+                              f"Host *\n    IdentityFile {self.key_file}\n    IdentitiesOnly yes\n"
+                              f"    UserKnownHostsFile {self.known_hosts}\n    StrictHostKeyChecking yes\n    BatchMode yes\n")
+            result = await run("ssh", "-F", str(config), f"jumped-{self.target}", "echo jumped")
+            self.assertEqual((result.status, result.stdout), (0, b"jumped\n"), result.stderr)
+
+    @unittest.skipUnless(shutil.which("rsync"), "requires rsync")
+    async def test_rsync_transfer(self):
+        local = self.path / "payload.bin"
+        local.write_bytes(bytes(range(256)) * 4096)
+        destination = f"{self.target}@127.0.0.1:/tmp/{secrets.token_hex(8)}.bin"
+        result = await run("rsync", "-a", "-e", shlex.join(self.ssh_args()), str(local), destination)
+        self.assertEqual(result.status, 0, result.stderr)
+        downloaded = self.path / "downloaded.bin"
+        result = await run("rsync", "-a", "-e", shlex.join(self.ssh_args()), destination, str(downloaded))
+        self.assertEqual(result.status, 0, result.stderr)
+        self.assertEqual(local.read_bytes(), downloaded.read_bytes())
+
+    async def test_disconnect_and_shutdown_reap_host_processes(self):
+        thread_children = Path(f"/proc/{os.getpid()}/task/{os.getpid()}/children")
+        for term_type, shutdown in ((None, False), ("xterm", False), ("xterm", True)):
+            client = await self.connect()
+            self.addAsyncCleanup(client.wait_closed)
+            self.addCleanup(client.abort)
+            process = await client.create_process('echo "ready $$"; exec sleep 90',
+                                                  term_type=term_type, encoding=None)
+            ready = (await asyncio.wait_for(process.stdout.readline(), 8)).split()
+            self.assertEqual(ready[0], b"ready")
+            container_pid = str(int(ready[1]))
+            children = [pid for pid in thread_children.read_text().split()
+                        if b"\0container\0exec\0" in Path(f"/proc/{pid}/cmdline").read_bytes()]
+            self.assertTrue(children, "no host-side docker exec process found")
+            if shutdown:
+                await self.gateway.close(self.listener)
+                self.listener = None
+            else:
+                client.abort()
+            await asyncio.wait_for(client.wait_closed(), 5)
+            async with asyncio.timeout(5):
+                while self.gateway.tasks or any(Path(f"/proc/{pid}").exists() for pid in children):
+                    await asyncio.sleep(0.05)
+            state = await run("docker", "exec", self.target, "/bin/sh", "-c",
+                              'if test -r "/proc/$1/stat"; then cut -d " " -f 3 "/proc/$1/stat"; '
+                              'else echo exited; fi', "sh", container_pid)
+            self.assertEqual(state.status, 0, state.stderr)
+            phase = "shutdown" if shutdown else "disconnect"
+            mode = "PTY" if term_type else "pipe"
+            print(f"Docker foreground state after {mode} {phase}: {state.stdout.decode().strip()}", flush=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

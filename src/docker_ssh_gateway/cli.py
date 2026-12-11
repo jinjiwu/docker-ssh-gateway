@@ -1,0 +1,116 @@
+import argparse
+import asyncio
+import ipaddress
+import logging
+import os
+import re
+import sys
+
+import asyncssh
+
+from .config import ConfigError, Settings, read_host_key, read_routes
+from .docker import Docker, DockerError, find_docker
+
+
+COMMAND = "docker-ssh-gateway"
+HOST_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+
+
+def parser() -> argparse.ArgumentParser:
+    cli = argparse.ArgumentParser(prog=COMMAND, description="SSH access to authorized Docker containers")
+    commands = cli.add_subparsers(dest="command", required=True)
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--listen", help="bind address (default: 127.0.0.1)")
+    common.add_argument("--port", help="listen port (default: 2222)")
+    common.add_argument("--host-key", help="persistent Ed25519 private key")
+    common.add_argument("--authorized-keys", help="gateway public keys, one option-free key per line")
+    common.add_argument("--routes", help="TOML file specifying allowed container/user routes")
+    common.add_argument("--shell", help="auto (bash then sh), or an absolute container shell path")
+    common.add_argument("--docker", help="Docker CLI name or path")
+    commands.add_parser("serve", parents=[common], help="run in the foreground")
+    commands.add_parser("fingerprint", parents=[common], help="print the existing gateway host key fingerprint")
+    commands.add_parser("systemd-unit", parents=[common], help="print a systemd user service unit")
+    config = commands.add_parser("ssh-config", parents=[common], help="print OpenSSH client configuration")
+    config.add_argument("--alias", default="containers", help="gateway client alias")
+    config.add_argument("--host-key-alias", help="override the per-gateway known_hosts identity")
+    config.add_argument("--jump", help="existing SSH config alias of the jump host")
+    config.add_argument("--hostname", help="hostname or IP address as seen from the client or jump host")
+    config.add_argument("--running", action="store_true", help="emit shortcuts only for running containers")
+    return cli
+
+
+async def ssh_config(settings: Settings, args) -> str:
+    key_alias = args.host_key_alias or f"{args.alias}-key"
+    for name, value in (("alias", args.alias), ("host-key-alias", key_alias), ("jump", args.jump)):
+        if value is not None and not HOST_TOKEN.fullmatch(value):
+            raise ConfigError(f"invalid SSH {name}")
+
+    hostname = args.hostname or settings.listen
+    if not HOST_TOKEN.fullmatch(hostname):
+        try:
+            if "%" in hostname:
+                raise ValueError
+            ipaddress.ip_address(hostname)
+        except ValueError as exc:
+            raise ConfigError("invalid SSH hostname") from exc
+
+    routes = read_routes(settings.routes)
+    if args.running:
+        running = await Docker(find_docker(settings.docker)).running_names({route.container for route in routes.values()})
+        routes = {login: route for login, route in routes.items() if route.container in running}
+    aliases = {f"{args.alias}-{login}": login for login in sorted(routes)}
+    if args.jump in aliases or args.jump == args.alias:
+        raise ConfigError("the jump alias must differ from the generated gateway and container aliases")
+
+    lines = ["Host " + " ".join([args.alias, *aliases]), f"    HostName {hostname}",
+             f"    Port {settings.port}", f"    HostKeyAlias {key_alias}"]
+    if args.jump:
+        lines.append(f"    ProxyJump {args.jump}")
+    for alias, login in aliases.items():
+        lines.extend(("", f"Host {alias}", f"    User {login}"))
+    return "\n".join(lines)
+
+
+def systemd_unit(settings: Settings) -> str:
+    def quote(value):
+        value = str(value)
+        if any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ConfigError("control characters are not supported in systemd unit arguments")
+        return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
+
+    executable = os.path.abspath(sys.argv[0])
+    if not os.access(executable, os.X_OK):
+        raise ConfigError("run systemd-unit from the installed command")
+    args = [executable, "serve", "--listen", settings.listen, "--port", settings.port,
+            "--host-key", settings.host_key, "--authorized-keys", settings.authorized_keys,
+            "--routes", settings.routes, "--shell", settings.shell, "--docker", find_docker(settings.docker)]
+    # The ':' prefix disables systemd environment-variable substitution in ExecStart.
+    invocation = ":" + " ".join(quote(arg) for arg in args)
+    return ("[Unit]\nDescription=Docker SSH Gateway\n\n[Service]\n"
+            f"ExecStart={invocation}\nRestart=on-failure\nRestartSec=3s\n"
+            "KillMode=mixed\nTimeoutStopSec=10s\nUMask=0077\n\n[Install]\nWantedBy=default.target")
+
+
+def main() -> int:
+    args = parser().parse_args()
+    if sys.platform != "linux":
+        print(f"{COMMAND}: run the gateway tool on the Linux Docker host", file=sys.stderr)
+        return 1
+    try:
+        settings = Settings.from_args(args)
+        if args.command == "serve":
+            from .server import serve
+
+            logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+            logging.getLogger("asyncssh").setLevel(logging.WARNING)
+            asyncio.run(serve(settings))
+        elif args.command == "fingerprint":
+            print(read_host_key(settings.host_key).get_fingerprint())
+        elif args.command == "systemd-unit":
+            print(systemd_unit(settings))
+        elif args.command == "ssh-config":
+            print(asyncio.run(ssh_config(settings, args)))
+    except (OSError, ValueError, DockerError, asyncssh.KeyImportError) as exc:
+        print(f"{COMMAND}: {exc}", file=sys.stderr)
+        return 1
+    return 0

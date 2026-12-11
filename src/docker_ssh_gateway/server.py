@@ -1,0 +1,189 @@
+import asyncio
+import logging
+import signal
+
+import asyncssh
+
+from .bridge import pipe_session, pty_session
+from .config import TERMINAL_TYPE, Settings, read_host_key, read_public_keys, read_routes
+from .docker import Docker, DockerError, find_docker
+
+
+LOG = logging.getLogger(__name__)
+MAX_CONNECTIONS = 64
+MAX_CHANNELS = 64
+MAX_CHANNELS_PER_CONNECTION = 8
+
+
+class GatewaySession(asyncssh.SSHServerProcess):
+    def __init__(self, client):
+        super().__init__(client.gateway.handle_session, None, 3, False)
+        self.client = client
+        self.terminal = None
+
+    def pty_requested(self, term_type, term_size, term_modes):
+        return not term_type or TERMINAL_TYPE.fullmatch(term_type) is not None
+
+    def terminal_size_changed(self, width, height, pixwidth, pixheight):
+        if self.terminal is not None:
+            self.terminal.resize(width, height, pixwidth, pixheight)
+
+    def subsystem_requested(self, subsystem):
+        return False
+
+    def signal_received(self, signal_name):
+        # Ctrl+C on an allocated PTY goes through the container's terminal.
+        pass
+
+    def break_received(self, milliseconds):
+        return False
+
+    def connection_lost(self, exc):
+        self.client.channels.discard(self)
+        self.client.gateway.channels.discard(self)
+        super().connection_lost(exc)
+
+
+class GatewayClient(asyncssh.SSHServer):
+    def __init__(self, gateway):
+        self.gateway = gateway
+        self.channels = set()
+
+    def connection_made(self, conn):
+        self.connection = conn
+        if self.gateway.closing or len(self.gateway.connections) >= MAX_CONNECTIONS:
+            conn.abort()
+            return
+        self.gateway.connections.add(conn)
+
+    def connection_lost(self, exc):
+        self.gateway.connections.discard(self.connection)
+
+    def begin_auth(self, username):
+        return True
+
+    def public_key_auth_supported(self):
+        return True
+
+    def validate_public_key(self, username, key):
+        return key.public_data in self.gateway.keys
+
+    def session_requested(self):
+        if (self.gateway.closing or len(self.channels) >= MAX_CHANNELS_PER_CONNECTION
+                or len(self.gateway.channels) >= MAX_CHANNELS):
+            return False
+        session = GatewaySession(self)
+        self.channels.add(session)
+        self.gateway.channels.add(session)
+        return session
+
+
+class Gateway:
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self.routes = read_routes(settings.routes)
+        self.keys = read_public_keys(settings.authorized_keys)
+        self.host_key = read_host_key(settings.host_key, create=True)
+        self.docker = Docker(find_docker(settings.docker))
+        self.connections = set()
+        self.channels = set()
+        self.tasks = set()
+        self.closing = False
+
+    async def listen(self):
+        return await asyncssh.listen(
+            self.settings.listen, self.settings.port, config=None,
+            server_factory=lambda: GatewayClient(self), server_host_keys=[self.host_key],
+            encoding=None, line_editor=False, accept_env=None, allow_scp=False,
+            agent_forwarding=False, x11_forwarding=False, host_based_auth=False,
+            gss_host=None, gss_auth=False, gss_kex=False,
+            password_auth=False, kbdint_auth=False, public_key_auth=True,
+            login_timeout=20, keepalive_interval=30, keepalive_count_max=3,
+            window=256 * 1024,
+        )
+
+    async def handle_session(self, session: GatewaySession) -> None:
+        if self.closing or len(self.tasks) >= MAX_CHANNELS:
+            session.exit(1)
+            return
+        handler = asyncio.current_task()
+        self.tasks.add(handler)
+        work = asyncio.create_task(self.run_session(session))
+        disconnected = asyncio.create_task(session.channel.wait_closed())
+        try:
+            completed, _ = await asyncio.wait((work, disconnected), return_when=asyncio.FIRST_COMPLETED)
+            if work not in completed or disconnected in completed:
+                return
+            try:
+                status = work.result()
+            except DockerError as exc:
+                session.stderr.write(f"docker-ssh-gateway: {exc}\n".encode())
+                status = 1
+            except Exception:
+                LOG.exception("SSH session failed")
+                session.stderr.write(b"docker-ssh-gateway: session failed; see the gateway log\n")
+                status = 1
+            session.exit(status if status >= 0 else 128 - status)
+        finally:
+            work.cancel()
+            disconnected.cancel()
+            await asyncio.gather(work, disconnected, return_exceptions=True)
+            self.tasks.discard(handler)
+
+    async def run_session(self, session: GatewaySession) -> int:
+        route = self.routes.get(session.channel.get_extra_info("username"))
+        if route is None:
+            raise DockerError("route not authorized")
+        command = session.command
+        if command is not None and ("\0" in command or len(command.encode()) > 65536):
+            raise DockerError("invalid or oversized SSH command")
+
+        container_id, state = await self.docker.container_id(route.container)
+        if state != "running":
+            message = f"container {route.container!r} is {state}"
+            try:
+                names = await self.docker.running_names({entry.container for entry in self.routes.values()})
+            except DockerError:
+                raise DockerError(message) from None
+            raise DockerError(f"{message}; authorized running containers: {', '.join(names) or '(none)'}")
+
+        shell = await self.docker.select_shell(route, container_id, self.settings.shell)
+        term = session.term_type
+        if term == "":
+            term = "dumb"
+        args = self.docker.exec_args(route, container_id, terminal=term, interactive=True)
+        args.append(shell)
+        if command is not None:
+            args.extend(("-c", command))
+        LOG.info("opening %s session for %s", "PTY" if term else "pipe", route.login)
+        return await (pty_session(session, args) if term else pipe_session(session, args))
+
+    async def close(self, listener):
+        self.closing = True
+        listener.close()
+        connections = list(self.connections)
+        for conn in connections:
+            conn.close()
+        if self.tasks:
+            _, pending = await asyncio.wait(list(self.tasks), timeout=5)
+            if pending:
+                LOG.error("%d SSH session handlers exceeded the shutdown grace period", len(pending))
+        for conn in connections:
+            conn.abort()
+        await listener.wait_closed()
+
+
+async def serve(settings: Settings) -> None:
+    gateway = Gateway(settings)
+    stopping = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, stopping.set)
+
+    listener = await gateway.listen()
+    LOG.info("listening on %s port %d with host key %s",
+             settings.listen, listener.get_port(), gateway.host_key.get_fingerprint())
+    try:
+        await stopping.wait()
+    finally:
+        await gateway.close(listener)

@@ -1,0 +1,32 @@
+name: Linux integration tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.10.5"
+          require-checksums: true
+          python-version: "3.11"
+      - name: Verify integration prerequisites
+        run: |
+          docker info --format '{{ .ServerVersion }}'
+          ssh -V
+          rsync --version | head -n 1
+      - name: Test with Docker and OpenSSH
+        run: uv run --locked python -m unittest discover -s tests -v
+      - name: Build the package
+        run: uv build
