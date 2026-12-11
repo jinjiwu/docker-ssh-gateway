@@ -18,11 +18,7 @@ From a checkout, run `uv tool install .`. If the installed command is outside `P
 
 ### Use the existing host SSH login
 
-With `serve --unix`, the host's OpenSSH server authenticates the user. The gateway listens on a private Unix socket and checks the Linux user ID of each connecting process. Run the gateway under the same host account as the host's SSH alias.
-
-```sh
-tmux new-session -s docker-ssh-gateway 'docker-ssh-gateway serve --unix'
-```
+The host's OpenSSH server authenticates the user and starts `docker-ssh-gateway stdio` for the connection. The gateway exchanges data over that command's standard input and output. The SSH account on the host needs access to Docker.
 
 Assuming you can already connect with `ssh my-server`, add a container alias to your local `~/.ssh/config`. Replace `devbox` with the target container name and the executable path with the result of `command -v docker-ssh-gateway` on the host.
 
@@ -33,9 +29,9 @@ Host devbox
     ProxyCommand ssh -T my-server /home/alex/.local/bin/docker-ssh-gateway stdio
 ```
 
-Run `ssh devbox` to connect. This mode needs no gateway `authorized_keys` file. The client still verifies the gateway's host key, whose fingerprint is available with `docker-ssh-gateway fingerprint` on the host. The default socket is `~/.local/state/docker-ssh-gateway/ssh.sock`. To override it, give `serve --unix` and `stdio` the same absolute `--socket` path in a private directory owned by the current host user.
+Run `ssh devbox` to connect. This mode needs no persistent gateway process, `ssh.sock` file, or separate `authorized_keys` file. The client still verifies the gateway's host key. The first connection creates it, and `docker-ssh-gateway fingerprint` displays its fingerprint on the host.
 
-The gateway runs in the foreground inside tmux. Press `Ctrl+b`, then `d`, to detach. Use `tmux attach-session -t docker-ssh-gateway` to return to its output. Press `Ctrl+c` in the gateway pane to stop it.
+To connect to an existing `serve --unix` listener, pass its absolute path explicitly with `stdio --socket`.
 
 ### TCP listener with separate key authentication
 
@@ -52,6 +48,8 @@ tmux new-session -s docker-ssh-gateway 'docker-ssh-gateway serve'
 Use the container name as the SSH login. For example, `devbox` enters the `devbox` container as its configured Docker user. Names are matched exactly. The gateway looks up the current container ID for each session and uses that ID for `docker exec`.
 
 For the TCP listener, put each option-free OpenSSH public key on its own line. A missing file, a malformed line, or an empty key list stops startup. Restart the gateway to apply key or route changes. Either mode creates a private Ed25519 host key with mode `0600` on first startup. Back it up if you need to preserve the gateway's identity across host migrations.
+
+The gateway runs in the foreground inside tmux. Press `Ctrl+b`, then `d`, to detach. Use `tmux attach-session -t docker-ssh-gateway` to return to its output. Press `Ctrl+c` in the gateway pane to stop it.
 
 ### Optional container and user allowlist
 

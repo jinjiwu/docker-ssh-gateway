@@ -18,11 +18,7 @@ uv tool install git+https://github.com/jinjiwu/docker-ssh-gateway.git
 
 ### 复用宿主机 SSH 登录
 
-使用 `serve --unix` 时，宿主机 OpenSSH 负责用户认证。网关监听私有 Unix socket，并检查连接进程的 Linux 用户身份。运行网关的宿主机账号与下方 SSH 别名使用的账号需要一致。
-
-```sh
-tmux new-session -s docker-ssh-gateway 'docker-ssh-gateway serve --unix'
-```
+宿主机 OpenSSH 负责用户认证。认证完成后，SSH 服务按连接启动 `docker-ssh-gateway stdio`，将数据通过标准输入输出交给网关。登录宿主机的账号需要能访问 Docker。
 
 假设本机已有 `Host my-server`，在本机的 `~/.ssh/config` 添加容器别名。将 `devbox` 换成实际容器名，将示例程序路径换成宿主机上 `command -v docker-ssh-gateway` 的输出。
 
@@ -33,9 +29,9 @@ Host devbox
     ProxyCommand ssh -T my-server /home/alex/.local/bin/docker-ssh-gateway stdio
 ```
 
-执行 `ssh devbox` 即可登录。网关在这个模式下无需配置 `authorized_keys`。客户端仍会验证网关的主机指纹，可在宿主机用 `docker-ssh-gateway fingerprint` 查看。默认 socket 路径是 `~/.local/state/docker-ssh-gateway/ssh.sock`。如需指定路径，让 `serve --unix` 和 `stdio` 使用同一个绝对 `--socket` 路径，且目录由当前宿主机账号独占。
+执行 `ssh devbox` 即可登录。这种用法无需常驻网关、`ssh.sock` 文件或单独的 `authorized_keys`。客户端仍会验证网关主机指纹。首次发起连接时会自动生成主机私钥，可以在宿主机用 `docker-ssh-gateway fingerprint` 查看指纹。
 
-网关在 tmux 窗格里前台运行。依次按 `Ctrl+b` 和 `d` 可离开会话，用 `tmux attach-session -t docker-ssh-gateway` 回去查看输出。在网关窗格内按 `Ctrl+c` 停止程序。
+已有的 `serve --unix` 常驻实例仍可通过 `stdio --socket <绝对路径>` 显式连接。
 
 ### TCP 监听与独立公钥认证
 
@@ -50,6 +46,8 @@ tmux new-session -s docker-ssh-gateway 'docker-ssh-gateway serve'
 ```
 
 TCP 模式的 `authorized_keys` 每行放一把不带选项的 OpenSSH 公钥。文件缺失、为空或格式错误时，网关会拒绝启动。两种模式首次启动时都会生成权限为 `0600` 的持久化 Ed25519 主机私钥。更新公钥或路由后，重启网关使配置生效。
+
+网关在 tmux 窗格里前台运行。依次按 `Ctrl+b` 和 `d` 可离开会话，用 `tmux attach-session -t docker-ssh-gateway` 回去查看输出。在网关窗格内按 `Ctrl+c` 停止程序。
 
 ## TCP 模式的 OpenSSH 客户端配置
 

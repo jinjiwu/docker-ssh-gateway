@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import sys
+import warnings
 from pathlib import Path
 
 from .config import ConfigError, Settings, read_host_key, read_routes
@@ -29,8 +30,8 @@ def parser() -> argparse.ArgumentParser:
     serve = commands.add_parser("serve", parents=[common], help="run in the foreground")
     serve.add_argument("--unix", action="store_true", help="accept only same-user Unix socket connections")
     serve.add_argument("--socket", type=Path, help="override the private Unix socket path")
-    stdio = commands.add_parser("stdio", help="relay a host SSH session to the private Unix socket")
-    stdio.add_argument("--socket", type=Path, help="override the private Unix socket path")
+    stdio = commands.add_parser("stdio", parents=[common], help="run a gateway session over host SSH stdio")
+    stdio.add_argument("--socket", type=Path, help="relay to an existing private listener instead")
     commands.add_parser("fingerprint", parents=[common], help="print the existing gateway host key fingerprint")
     commands.add_parser("systemd-unit", parents=[common], help="print a systemd user service unit")
     config = commands.add_parser("ssh-config", parents=[common], help="print OpenSSH client configuration")
@@ -105,13 +106,19 @@ def main() -> int:
         print(f"{COMMAND}: run the gateway tool on the Linux Docker host", file=sys.stderr)
         return 1
     try:
-        if args.command == "stdio":
-            from .local import default_socket_path, relay_stdio
+        if args.command == "stdio" and args.socket is not None:
+            from .local import relay_stdio
 
-            relay_stdio(args.socket.expanduser().absolute() if args.socket else default_socket_path())
+            asyncio.run(relay_stdio(args.socket.expanduser().absolute()))
             return 0
         settings = Settings.from_args(args)
-        if args.command == "serve":
+        if args.command == "stdio":
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", message="DSA is deprecated.*", module=r"asyncssh\.crypto\.(misc|dsa)$")
+                from .server import serve_stdio
+
+            asyncio.run(serve_stdio(settings))
+        elif args.command == "serve":
             from .local import default_socket_path
             from .server import serve
 

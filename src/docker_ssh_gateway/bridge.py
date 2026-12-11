@@ -20,6 +20,23 @@ async def _write(writer, chunk: bytes) -> None:
     await writer.drain()
 
 
+async def wait_fd(fd: int, *, writable: bool = False) -> None:
+    loop = asyncio.get_running_loop()
+    ready = loop.create_future()
+    register = loop.add_writer if writable else loop.add_reader
+    unregister = loop.remove_writer if writable else loop.remove_reader
+
+    def mark_ready():
+        if not ready.done():
+            ready.set_result(None)
+
+    register(fd, mark_ready)
+    try:
+        await ready
+    finally:
+        unregister(fd)
+
+
 async def _pipe_input(source, destination) -> None:
     try:
         await _copy(source.read, lambda chunk: _write(destination, chunk))
@@ -62,28 +79,12 @@ class PseudoTerminal:
             except ProcessLookupError:
                 pass
 
-    async def _when_ready(self, writable: bool = False) -> None:
-        loop = asyncio.get_running_loop()
-        ready = loop.create_future()
-        register = loop.add_writer if writable else loop.add_reader
-        unregister = loop.remove_writer if writable else loop.remove_reader
-
-        def mark_ready():
-            if not ready.done():
-                ready.set_result(None)
-
-        register(self.master, mark_ready)
-        try:
-            await ready
-        finally:
-            unregister(self.master)
-
     async def read(self, size: int) -> bytes:
         while True:
             try:
                 return os.read(self.master, size)
             except BlockingIOError:
-                await self._when_ready()
+                await wait_fd(self.master)
             except OSError as exc:
                 if exc.errno == errno.EIO:
                     return b""
@@ -95,7 +96,7 @@ class PseudoTerminal:
             try:
                 remaining = remaining[os.write(self.master, remaining):]
             except BlockingIOError:
-                await self._when_ready(writable=True)
+                await wait_fd(self.master, writable=True)
             except OSError as exc:
                 if exc.errno == errno.EIO:
                     return

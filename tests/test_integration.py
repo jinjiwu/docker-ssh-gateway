@@ -327,43 +327,54 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_private_socket_through_authenticated_host_ssh(self):
         path = self.path / "private" / "ssh.sock"
-        executable = str(Path(sys.executable).with_name("docker-ssh-gateway"))
         settings = replace(self.settings, authorized_keys=self.path / "unused-key-file", routes=None)
-
-        async def host_exec(process):
-            if process.command == "fixture-stdio":
-                status = await pipe_session(process, [executable, "stdio", "--socket", str(path)])
-                process.exit(status)
-            else:
-                process.exit(1)
-
         with private_listener(path) as sock:
             local = Gateway(settings, sock)
             listener = await local.listen()
             try:
-                host_key = asyncssh.generate_private_key("ssh-ed25519")
-                async with await asyncssh.listen("127.0.0.1", 0, server_host_keys=[host_key],
-                                                 authorized_client_keys=str(self.keys), config=None,
-                                                 process_factory=host_exec, encoding=None) as host:
-                    self.known_hosts.write_bytes(f"[127.0.0.1]:{host.get_port()} ".encode()
-                                                 + host_key.export_public_key()
-                                                 + b"private-key " + local.host_key.export_public_key())
-                    host_config = self.path / "host_config"
-                    host_config.write_text(
-                        f"Host fixture-host\n    HostName 127.0.0.1\n    Port {host.get_port()}\n"
-                        f"    User fixture\n    IdentityFile {self.key_file}\n    IdentitiesOnly yes\n"
-                        f"    UserKnownHostsFile {self.known_hosts}\n    StrictHostKeyChecking yes\n    BatchMode yes\n"
-                    )
-                    proxy = shlex.join(["ssh", "-F", str(host_config), "-T", "fixture-host", "fixture-stdio"])
-                    payload = bytes(range(256)) * 4096
-                    result = await run("ssh", "-F", "/dev/null", "-T", "-o", f"ProxyCommand={proxy}",
-                                       "-o", "HostKeyAlias=private-key", "-o", "PubkeyAuthentication=no",
-                                       "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-                                       "-o", f"UserKnownHostsFile={self.known_hosts}",
-                                       f"{self.unlisted}@private-gateway", "id -u; cat; exit 37", data=payload)
-                    self.assertEqual((result.status, result.stdout, result.stderr), (37, b"65534\n" + payload, b""))
+                await self.check_stdio_login(local.host_key, ["--socket", str(path)])
             finally:
                 await local.close(listener)
+
+    async def test_stdio_runs_through_host_ssh_without_listener_or_key_file(self):
+        await self.gateway.close(self.listener)
+        self.listener = None
+        isolated_home = self.path / "isolated-home"
+        isolated_home.mkdir()
+        await self.check_stdio_login(self.gateway.host_key, ["--host-key", str(self.host_key)],
+                                     ["env", f"HOME={isolated_home}", f"XDG_CONFIG_HOME={isolated_home / '.config'}"])
+        self.assertEqual(list(isolated_home.iterdir()), [])
+
+    async def check_stdio_login(self, inner_host_key, args, env_command=()):
+        executable = str(Path(sys.executable).with_name("docker-ssh-gateway"))
+
+        async def host_exec(process):
+            if process.command == "fixture-stdio":
+                status = await pipe_session(process, [*env_command, executable, "stdio", *args])
+                process.exit(status)
+            else:
+                process.exit(1)
+
+        host_key = asyncssh.generate_private_key("ssh-ed25519")
+        async with await asyncssh.listen("127.0.0.1", 0, server_host_keys=[host_key],
+                                         authorized_client_keys=str(self.keys), config=None,
+                                         process_factory=host_exec, encoding=None) as host:
+            self.known_hosts.write_bytes(f"[127.0.0.1]:{host.get_port()} ".encode() + host_key.export_public_key()
+                                         + b"private-key " + inner_host_key.export_public_key())
+            host_config = self.path / "host_config"
+            host_config.write_text(
+                f"Host fixture-host\n    HostName 127.0.0.1\n    Port {host.get_port()}\n"
+                f"    User fixture\n    IdentityFile {self.key_file}\n    IdentitiesOnly yes\n"
+                f"    UserKnownHostsFile {self.known_hosts}\n    StrictHostKeyChecking yes\n    BatchMode yes\n"
+            )
+            proxy = shlex.join(["ssh", "-F", str(host_config), "-T", "fixture-host", "fixture-stdio"])
+            payload = bytes(range(256)) * 4096
+            result = await run("ssh", "-F", "/dev/null", "-T", "-o", f"ProxyCommand={proxy}",
+                               "-o", "HostKeyAlias=private-key", "-o", "PubkeyAuthentication=no",
+                               "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                               "-o", f"UserKnownHostsFile={self.known_hosts}",
+                               f"{self.unlisted}@private-gateway", "id -u; cat; exit 37", data=payload)
+            self.assertEqual((result.status, result.stdout, result.stderr), (37, b"65534\n" + payload, b""))
 
     @unittest.skipUnless(shutil.which("rsync"), "requires rsync")
     async def test_rsync_transfer(self):

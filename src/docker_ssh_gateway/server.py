@@ -10,7 +10,7 @@ import asyncssh
 from .bridge import pipe_session, pty_session
 from .config import CONTAINER_NAME, TERMINAL_TYPE, ConfigError, Route, Settings, read_host_key, read_public_keys, read_routes
 from .docker import Docker, DockerError, find_docker
-from .local import private_listener, same_user_peer
+from .local import private_listener, relay_stream, same_user_peer
 
 
 LOG = logging.getLogger(__name__)
@@ -106,7 +106,10 @@ class Gateway:
     async def listen(self):
         endpoint = ({"host": self.settings.listen, "port": self.settings.port}
                     if self.unix_socket is None else {"sock": self.unix_socket})
-        return await asyncssh.listen(
+        return await asyncssh.listen(**endpoint, **self._ssh_options())
+
+    def _ssh_options(self):
+        return dict(
             config=None,
             server_factory=lambda: GatewayClient(self), server_host_keys=[self.host_key],
             encoding=None, line_editor=False, accept_env=None, allow_scp=False,
@@ -114,7 +117,7 @@ class Gateway:
             gss_host=None, gss_auth=False, gss_kex=False,
             password_auth=False, kbdint_auth=False, public_key_auth=self.keys is not None,
             login_timeout=20, keepalive_interval=30, keepalive_count_max=3,
-            window=256 * 1024, **endpoint,
+            window=256 * 1024,
         )
 
     async def handle_session(self, session: GatewaySession) -> None:
@@ -178,9 +181,10 @@ class Gateway:
         LOG.info("opening %s session for %s", "PTY" if term else "pipe", route.login)
         return await (pty_session(session, args) if term else pipe_session(session, args))
 
-    async def close(self, listener):
+    async def close(self, listener=None):
         self.closing = True
-        listener.close()
+        if listener is not None:
+            listener.close()
         connections = list(self.connections)
         for conn in connections:
             conn.close()
@@ -190,7 +194,35 @@ class Gateway:
                 LOG.error("%d SSH session handlers exceeded the shutdown grace period", len(pending))
         for conn in connections:
             conn.abort()
-        await listener.wait_closed()
+        if listener is not None:
+            await listener.wait_closed()
+
+
+async def serve_stdio(settings: Settings) -> None:
+    # Both endpoints stay within this process. There is no listener for other clients.
+    server_end, relay_end = socket.socketpair()
+    with server_end, relay_end:
+        gateway = Gateway(settings, server_end)
+        loop = asyncio.get_running_loop()
+        handler = asyncio.current_task()
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            loop.add_signal_handler(sig, handler.cancel)
+        relay = asyncio.create_task(relay_stream(relay_end))
+        try:
+            conn = await asyncssh.run_server(server_end, **gateway._ssh_options())
+            await conn.wait_closed()
+            await relay
+        except asyncssh.DisconnectError:
+            if relay.done():
+                relay.result()
+        except asyncio.CancelledError:
+            pass
+        finally:
+            for sig in (signal.SIGTERM, signal.SIGHUP):
+                loop.remove_signal_handler(sig)
+            relay.cancel()
+            await asyncio.gather(relay, return_exceptions=True)
+            await gateway.close()
 
 
 async def serve(settings: Settings, unix_path: Path | None = None) -> None:

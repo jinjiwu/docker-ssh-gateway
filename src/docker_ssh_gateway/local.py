@@ -1,11 +1,14 @@
+import asyncio
 import fcntl
 import os
 import socket
 import stat
 import struct
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
-from threading import Thread
+
+from .bridge import wait_fd
+from .docker import CHUNK_SIZE
 
 
 def default_socket_path() -> Path:
@@ -71,7 +74,7 @@ def private_listener(path: Path):
         os.close(fd)
 
 
-def relay_stdio(path: Path) -> None:
+async def relay_stdio(path: Path) -> None:
     """Carry the inner SSH connection over an authenticated host SSH channel."""
     _check_private_directory(path.parent)
     info = path.lstat()
@@ -82,21 +85,50 @@ def relay_stdio(path: Path) -> None:
         peer.connect(str(path))
         if not same_user_peer(peer):
             raise PermissionError("gateway socket is served by a different host user")
+        await relay_stream(peer)
 
-        def upload():
-            try:
-                while chunk := os.read(0, 32768):
-                    peer.sendall(chunk)
-                peer.shutdown(socket.SHUT_WR)
-            except OSError:
-                # An SSH client may close its input or socket first.
-                pass
 
-        Thread(target=upload, daemon=True).start()
+async def relay_stream(peer: socket.socket) -> None:
+    """Relay bytes on the host SSH channel to a connected local endpoint."""
+    loop = asyncio.get_running_loop()
+
+    async def upload():
         try:
-            while chunk := peer.recv(32768):
-                remaining = memoryview(chunk)
-                while remaining:
-                    remaining = remaining[os.write(1, remaining):]
+            while True:
+                try:
+                    chunk = os.read(0, CHUNK_SIZE)
+                except BlockingIOError:
+                    await wait_fd(0)
+                    continue
+                if not chunk:
+                    return
+                await loop.sock_sendall(peer, chunk)
         except (BrokenPipeError, ConnectionResetError):
             pass
+        finally:
+            with suppress(OSError):
+                peer.shutdown(socket.SHUT_WR)
+
+    with peer:
+        peer.setblocking(False)
+        modes = {fd: os.get_blocking(fd) for fd in (0, 1)}
+        try:
+            for fd in modes:
+                os.set_blocking(fd, False)
+            async with asyncio.TaskGroup() as relay:
+                upstream = relay.create_task(upload())
+                try:
+                    while chunk := await loop.sock_recv(peer, CHUNK_SIZE):
+                        remaining = memoryview(chunk)
+                        while remaining:
+                            try:
+                                remaining = remaining[os.write(1, remaining):]
+                            except BlockingIOError:
+                                await wait_fd(1, writable=True)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                finally:
+                    upstream.cancel()
+        finally:
+            for fd, blocking in modes.items():
+                os.set_blocking(fd, blocking)
