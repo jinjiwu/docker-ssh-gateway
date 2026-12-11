@@ -1,0 +1,50 @@
+name: Publish release
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: publish-release
+  queue: max
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.10.5"
+          require-checksums: true
+          python-version: "3.11"
+      - name: Select version and build distributions
+        id: build
+        run: |
+          git fetch --tags origin
+          tag=$(bash .github/scripts/next-release-tag.sh)
+          uv version "$tag" --no-sync
+          uv build
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+      - name: Push the tag and publish to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.build.outputs.tag }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- pyproject.toml uv.lock
+          git commit -m "Release $RELEASE_TAG"
+          git tag -a "$RELEASE_TAG" -m "Release $RELEASE_TAG"
+          git push origin "refs/tags/$RELEASE_TAG"
+          gh release create "$RELEASE_TAG" "dist/docker_ssh_gateway-$RELEASE_TAG.tar.gz" \
+            "dist/docker_ssh_gateway-$RELEASE_TAG-py3-none-any.whl" \
+            --verify-tag --title "$RELEASE_TAG" --generate-notes

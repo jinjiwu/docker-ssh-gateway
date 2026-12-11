@@ -1,104 +1,91 @@
 # Docker SSH Gateway
 
-Use OpenSSH to open a shell or run commands in an authorized, running Docker container. The gateway runs on the Linux host and starts each session with `docker exec`. Container images stay as they are, with no in-container SSH server required.
+[English](README.en.md)
 
-This tool is for a single operator or a group with the same trust level. Without a route file, each accepted key can enter any running container as its configured Docker user, which is commonly root. Use a route file to limit access to specific containers and users. The host service account needs access to the chosen Docker daemon. A conventional Docker group grants root-level access to the host. Review the privileges, mounts, and Docker socket access of each reachable container.
+用 OpenSSH 登录正在运行的 Docker 容器，或在容器内执行命令。网关运行在 Linux 宿主机上，通过 `docker exec` 启动每个会话。容器镜像无需改动，容器内也无需运行 `sshd`。
 
-## Install and configure the host
+适合单人或同一信任域内的开发环境。省略路由文件时，每把获准公钥都能以容器配置的默认用户进入任意运行中的容器，默认用户可能是 `root`。可以通过路由文件收窄访问范围。运行网关的宿主机账号需要能够访问 Docker，传统 Docker 的 `docker` 用户组具有宿主机 root 级权限。
 
-Prerequisites are a Linux host with a working Docker CLI and daemon, `uv`, and a usable `/bin/bash` or `/bin/sh` in each target container. A configured absolute shell path also works. For `rsync`, both endpoints need `rsync`.
+## 在宿主机安装并运行
+
+宿主机需要 `uv`、可用的 Docker CLI 和 Docker 守护进程。目标容器需要 `/bin/bash`、`/bin/sh` 或通过 `--shell` 指定的可执行 shell。通过 `rsync` 同步时，两端都需要安装 `rsync`。
 
 ```sh
 uv tool install git+https://github.com/jinjiwu/docker-ssh-gateway.git
 ```
 
-From a checkout, run `uv tool install .`. If the installed command is outside `PATH`, use `uv tool update-shell` and open a new shell. Pin to a reviewed Git revision with a `@<commit-or-tag>` suffix when deploying a specific version.
+从源码目录安装时，运行 `uv tool install .`。如果安装后的命令还不在 `PATH` 中，运行 `uv tool update-shell` 后重新打开登录 shell。
 
 ```sh
 config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/docker-ssh-gateway"
 install -d -m 700 "$config_dir"
-# Replace /path/to/client.pub with the public key you want to authorize.
+# 将 /path/to/client.pub 替换为允许接入的客户端公钥文件。
 install -m 600 /path/to/client.pub "$config_dir/authorized_keys"
-docker-ssh-gateway serve
+tmux new-session -s docker-ssh-gateway 'docker-ssh-gateway serve'
 ```
 
-Use the container name as the SSH login. For example, `devbox` enters the `devbox` container as its configured Docker user. Names are matched exactly. The gateway looks up the current container ID for each session and uses that ID for `docker exec`.
+网关在 tmux 窗格里前台运行。依次按 `Ctrl+b` 和 `d` 可离开会话，用 `tmux attach-session -t docker-ssh-gateway` 回去查看输出。在网关窗格内按 `Ctrl+c` 停止程序。
 
-The gateway reads its own option-free OpenSSH public key file. Put each authorized `.pub` key on its own line. A missing file, a malformed line, or an empty key list stops startup. Restart the gateway to apply key or route changes. On first startup it creates a private Ed25519 host key with mode `0600`. Back it up if you need to preserve the gateway's identity across host migrations.
+网关使用独立的 `authorized_keys`，每行放一把不带选项的 OpenSSH 公钥。文件缺失、为空或格式错误时，网关会拒绝启动。首次启动会生成权限为 `0600` 的持久化 Ed25519 主机私钥。更新公钥或路由后，重启网关使配置生效。
 
-### Optional container and user allowlist
+## 配置 OpenSSH 客户端
 
-Create a `routes.toml` file in the config directory to require an explicit route for each allowed login:
-
-```sh
-cat >"$config_dir/routes.toml" <<'EOF'
-[routes]
-devbox = ["@default", "developer"]
-worker = ["1000"]
-EOF
-```
-
-`@default` grants the bare container-name login, and an explicit user grants a `user+container` login such as `developer+devbox` or `1000+worker`. Explicit user selection requires a route file. The gateway uses the default path when the file exists. Set `--routes` or `DSG_ROUTES` to require a particular file, including when running through systemd. An invalid route file or a missing explicitly configured file stops startup.
-
-## Connect with OpenSSH
-
-For loopback access, keep the existing SSH alias for the Docker host and let that account forward TCP to the exact gateway address and port. For example, with an existing `my-server` alias:
+默认只在宿主机的 `127.0.0.1:2222` 监听。假设本机已有 `my-server` 这个 SSH 跳板别名，且该账号允许转发到网关端口，可以在宿主机生成配置，再复制到本机的 `~/.ssh/config`。把具体的 `Host` 段放在 `Host *` 等通配规则之前。
 
 ```sh
-# Run on the Docker host, then copy the output into your local ~/.ssh/config.
 docker-ssh-gateway ssh-config --alias my-containers --jump my-server --running
 ```
 
-The generated aliases share one `HostKeyAlias` for the gateway. Choose a distinct `--alias` or `--host-key-alias` for each separate gateway. `--running` emits shortcuts for currently running authorized containers. Without it, shortcuts come from the route file when one is present, and the general entry point works in either mode. Place the generated host entries before any broad defaults in your local config. On first connect, compare the presented gateway fingerprint with `docker-ssh-gateway fingerprint` from your trusted host session.
+使用容器名作为 SSH 用户名。例如，容器名为 `devbox` 时，可以用以下命令登录或执行远程命令：
 
 ```sh
-ssh devbox@my-containers                  # general entry point
-ssh my-containers-devbox                  # fixed container using its default user
+ssh devbox@my-containers
+ssh my-containers-devbox
 ssh my-containers-devbox 'id; pwd'
 ssh -T devbox@my-containers 'cat' <input.bin >output.bin
-ssh developer+devbox@my-containers        # requires the example allowlist
 rsync -av ./project/ my-containers-devbox:/workspace/project/
 ```
 
-For direct access, start with `docker-ssh-gateway serve --listen <LAN-or-VPN-IP>`, then generate the client config with the same `--listen` value and without `--jump`. The gateway accepts a specific bind address. Ensure the chosen network can reach the port and limit exposure to your intended clients.
+`--running` 会为当前运行且可访问的容器生成快捷别名。省略它时，通用入口仍可使用，固定快捷别名由已有的路由文件生成。同一网关的别名共享一个 `HostKeyAlias`。配置多台网关时，用不同的 `--alias` 或 `--host-key-alias`。初次连接时，可通过可信的宿主机 SSH 会话运行 `docker-ssh-gateway fingerprint`，核对本机 OpenSSH 显示的网关指纹。
 
-## Settings and systemd user service
+走内网或 VPN 直连时，用 `docker-ssh-gateway serve --listen <内网或VPN地址>` 启动。生成客户端配置时传入同一个 `--listen` 地址，并省略 `--jump`。
 
-Command-line options take precedence over environment variables, then defaults. Under `$XDG_CONFIG_HOME` or `~/.config`, the default directory is `docker-ssh-gateway`.
+## 可选的路由限制
 
-| Flag | Environment variable | Default |
+省略 `routes.toml` 时，SSH 用户名直接填容器名，网关使用容器配置的默认用户。需要限制可访问的容器，或允许指定容器内用户时，在配置目录创建 `routes.toml`：
+
+```toml
+[routes]
+devbox = ["@default", "developer"]
+worker = ["1000"]
+```
+
+`@default` 允许用 `devbox` 登录并沿用容器默认用户。`developer` 允许用 `developer+devbox` 登录，`1000` 则可以用 `1000+worker` 登录。网关会自动读取默认路径上已有的路由文件。指定 `--routes` 或 `DSG_ROUTES` 后，指定的文件必须存在且有效。
+
+## 配置项
+
+配置优先级为命令行参数、环境变量、默认值。默认配置目录是 `$XDG_CONFIG_HOME/docker-ssh-gateway`，未设置 `$XDG_CONFIG_HOME` 时使用 `~/.config/docker-ssh-gateway`。
+
+| 参数 | 环境变量 | 默认值 |
 | --- | --- | --- |
 | `--listen` | `DSG_LISTEN` | `127.0.0.1` |
 | `--port` | `DSG_PORT` | `2222` |
-| `--host-key` | `DSG_HOST_KEY` | `host_ed25519` in the config directory |
-| `--authorized-keys` | `DSG_AUTHORIZED_KEYS` | `authorized_keys` in the config directory |
-| `--routes` | `DSG_ROUTES` | `routes.toml` in the config directory, when present |
-| `--shell` | `DSG_SHELL` | `auto` (`/bin/bash`, then `/bin/sh` if bash is missing) |
-| `--docker` | `DSG_DOCKER` | `docker` from `PATH` |
+| `--host-key` | `DSG_HOST_KEY` | 配置目录下的 `host_ed25519` |
+| `--authorized-keys` | `DSG_AUTHORIZED_KEYS` | 配置目录下的 `authorized_keys` |
+| `--routes` | `DSG_ROUTES` | 配置目录下已有的 `routes.toml` |
+| `--shell` | `DSG_SHELL` | `auto`，优先 `/bin/bash`，缺失时尝试 `/bin/sh` |
+| `--docker` | `DSG_DOCKER` | `PATH` 中的 `docker` |
 
-To register a systemd user service, generate a unit with the same options as the foreground command:
+## 会话行为
 
-```sh
-unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-mkdir -p "$unit_dir"
-docker-ssh-gateway systemd-unit >"$unit_dir/docker-ssh-gateway.service"
-systemctl --user daemon-reload
-systemctl --user enable --now docker-ssh-gateway.service
-journalctl --user -u docker-ssh-gateway.service -f
-```
+- 交互终端传递 `TERM`、窗口尺寸变化和 Ctrl+C。PTY 会合并进程的标准输出和标准错误。
+- 无 PTY 的会话按字节转发，保留独立的标准输出和标准错误。客户端结束标准输入后仍能接收命令输出和退出码。`rsync` 使用这种会话。
+- 断线或停机时，网关会回收宿主机侧的 Docker CLI 进程。容器内的命令可能在会话结束后继续运行。
+- 网关只接受公钥登录和 Shell/远程命令会话。SSH 转发和 SFTP 子系统会被拒绝。现代 `scp` 默认使用 SFTP，文件同步可使用 `rsync`。
 
-Where authorized by the host, use `loginctl enable-linger "$USER"` for boot startup and service operation after logout. The unit captures the configured argument values and resolves the Docker executable when it is generated. If the foreground session relied on `DOCKER_HOST`, `DOCKER_CONTEXT`, or another Docker CLI environment setting, configure the same environment for the user service. Stop the foreground listener before starting the service on the same port.
+## 开发与验证
 
-## Session behavior
-
-- A PTY session carries `TERM`, terminal size changes, and terminal input such as Ctrl+C. As with a regular TTY, it combines process stdout and stderr. Terminal capability data and programs such as tmux must be present in the container.
-- A non-PTY session preserves binary streams and separates stdout and stderr. Client stdin EOF closes only the input pipe, allowing output and the command exit status to arrive afterward. Keep `rsync` sessions non-PTY and keep shell startup output off stdout.
-- The gateway closes and reaps the host-side Docker CLI processes on disconnect and shutdown. Container-side process lifetime depends on Docker and the command. Detached work such as a tmux server can outlive a session. Silent network failures are detected by SSH keepalives.
-- SSH password login, SSH forwarding, and subsystems including SFTP are rejected. Modern `scp` uses SFTP by default. Use `rsync` over the exec channel where both endpoints have it. A VPN or jump host does not replace gateway public-key authentication.
-
-## Development and verification
-
-Use `uv` for Python execution and dependencies. On Linux with Docker, OpenSSH, and rsync:
+在装有 Docker、OpenSSH 和 rsync 的 Linux 环境中，使用 `uv` 运行测试并构建：
 
 ```sh
 uv sync --locked
@@ -106,4 +93,10 @@ uv run --locked python -m unittest discover -s tests -v
 uv build
 ```
 
-The integration suite creates disposable Alpine containers and test keys. It checks OpenSSH authentication, route selection, exit status, binary streams, PTY behavior, rsync, and host-side cleanup. It pulls the Alpine image and installs rsync only into the disposable test container.
+集成测试使用临时 Alpine 容器和测试密钥，覆盖公钥认证、路由、PTY、二进制流、rsync 和宿主机进程回收。
+
+## 手动发布版本
+
+在 GitHub 中打开 **Actions → Publish release → Run workflow**，选择默认分支。工作流按计算时的北京时间使用 `YYYY.M.MICRO`，月份不补零。每月首次发布的 `MICRO` 是 `0`，之后取当月已有标签中的最大 `MICRO` 加 `1`。例如已有 `2026.12.0`，下一次会使用 `2026.12.1`。
+
+Git 标签、该标签中的 Python 包版本、发布的 wheel 和源码包使用同一个版本号。安装某个已发布版本时，在 Git 安装 URL 后加上 `@<版本标签>`。

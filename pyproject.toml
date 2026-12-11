@@ -1,6 +1,6 @@
 [project]
 name = "docker-ssh-gateway"
-version = "0.2.0"
+version = "0.0.0.dev0"
 description = "Public-key SSH access to authorized Docker containers without an in-container SSH server"
 readme = "README.md"
 requires-python = ">=3.11"
