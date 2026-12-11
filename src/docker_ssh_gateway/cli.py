@@ -31,7 +31,9 @@ def parser() -> argparse.ArgumentParser:
     serve.add_argument("--unix", action="store_true", help="accept only same-user Unix socket connections")
     serve.add_argument("--socket", type=Path, help="override the private Unix socket path")
     stdio = commands.add_parser("stdio", parents=[common], help="run a gateway session over host SSH stdio")
-    stdio.add_argument("--socket", type=Path, help="relay to an existing private listener instead")
+    transport = stdio.add_mutually_exclusive_group()
+    transport.add_argument("--direct", action="store_true", help="start a session without a gateway listener")
+    transport.add_argument("--socket", type=Path, help="override the private Unix socket path")
     commands.add_parser("fingerprint", parents=[common], help="print the existing gateway host key fingerprint")
     commands.add_parser("systemd-unit", parents=[common], help="print a systemd user service unit")
     config = commands.add_parser("ssh-config", parents=[common], help="print OpenSSH client configuration")
@@ -106,10 +108,11 @@ def main() -> int:
         print(f"{COMMAND}: run the gateway tool on the Linux Docker host", file=sys.stderr)
         return 1
     try:
-        if args.command == "stdio" and args.socket is not None:
-            from .local import relay_stdio
+        if args.command == "stdio" and not args.direct:
+            from .local import default_socket_path, relay_stdio
 
-            asyncio.run(relay_stdio(args.socket.expanduser().absolute()))
+            path = args.socket.expanduser().absolute() if args.socket else default_socket_path()
+            asyncio.run(relay_stdio(path))
             return 0
         settings = Settings.from_args(args)
         if args.command == "stdio":

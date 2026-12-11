@@ -18,7 +18,7 @@ From a checkout, run `uv tool install .`. If the installed command is outside `P
 
 ### Use the existing host SSH login
 
-The host's OpenSSH server authenticates the user and starts `docker-ssh-gateway stdio` for the connection. The gateway exchanges data over that command's standard input and output. The SSH account on the host needs access to Docker.
+The host's OpenSSH server authenticates the user and starts `docker-ssh-gateway stdio --direct` for the connection. The gateway exchanges data over that command's standard input and output. The SSH account on the host needs access to Docker.
 
 Assuming you can already connect with `ssh my-server`, add a container alias to your local `~/.ssh/config`. Replace `devbox` with the target container name and the executable path with the result of `command -v docker-ssh-gateway` on the host.
 
@@ -26,12 +26,12 @@ Assuming you can already connect with `ssh my-server`, add a container alias to 
 Host devbox
     User devbox
     HostKeyAlias my-server-docker-gateway
-    ProxyCommand ssh -T my-server /home/alex/.local/bin/docker-ssh-gateway stdio
+    ProxyCommand ssh -T my-server /home/alex/.local/bin/docker-ssh-gateway stdio --direct
 ```
 
 Run `ssh devbox` to connect. This mode needs no persistent gateway process, `ssh.sock` file, or separate `authorized_keys` file. The client still verifies the gateway's host key. The first connection creates it, and `docker-ssh-gateway fingerprint` displays its fingerprint on the host.
 
-To connect to an existing `serve --unix` listener, pass its absolute path explicitly with `stdio --socket`.
+Use `stdio` to connect to an existing `serve --unix` listener, or `stdio --socket <absolute-path>` if it uses a custom path.
 
 ### TCP listener with separate key authentication
 

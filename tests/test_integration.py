@@ -341,8 +341,12 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.listener = None
         isolated_home = self.path / "isolated-home"
         isolated_home.mkdir()
-        await self.check_stdio_login(self.gateway.host_key, ["--host-key", str(self.host_key)],
-                                     ["env", f"HOME={isolated_home}", f"XDG_CONFIG_HOME={isolated_home / '.config'}"])
+        env_command = ["env", f"HOME={isolated_home}", f"XDG_CONFIG_HOME={isolated_home / '.config'}"]
+        executable = str(Path(sys.executable).with_name("docker-ssh-gateway"))
+        existing_mode = await run(*env_command, executable, "stdio")
+        self.assertEqual(existing_mode.status, 1)
+        self.assertIn(b"docker-ssh-gateway", existing_mode.stderr)
+        await self.check_stdio_login(self.gateway.host_key, ["--direct", "--host-key", str(self.host_key)], env_command)
         self.assertEqual(list(isolated_home.iterdir()), [])
 
     async def check_stdio_login(self, inner_host_key, args, env_command=()):

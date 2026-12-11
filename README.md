@@ -18,7 +18,7 @@ uv tool install git+https://github.com/jinjiwu/docker-ssh-gateway.git
 
 ### 复用宿主机 SSH 登录
 
-宿主机 OpenSSH 负责用户认证。认证完成后，SSH 服务按连接启动 `docker-ssh-gateway stdio`，将数据通过标准输入输出交给网关。登录宿主机的账号需要能访问 Docker。
+宿主机 OpenSSH 负责用户认证。认证完成后，SSH 服务按连接启动 `docker-ssh-gateway stdio --direct`，将数据通过标准输入输出交给网关。登录宿主机的账号需要能访问 Docker。
 
 假设本机已有 `Host my-server`，在本机的 `~/.ssh/config` 添加容器别名。将 `devbox` 换成实际容器名，将示例程序路径换成宿主机上 `command -v docker-ssh-gateway` 的输出。
 
@@ -26,12 +26,12 @@ uv tool install git+https://github.com/jinjiwu/docker-ssh-gateway.git
 Host devbox
     User devbox
     HostKeyAlias my-server-docker-gateway
-    ProxyCommand ssh -T my-server /home/alex/.local/bin/docker-ssh-gateway stdio
+    ProxyCommand ssh -T my-server /home/alex/.local/bin/docker-ssh-gateway stdio --direct
 ```
 
 执行 `ssh devbox` 即可登录。这种用法无需常驻网关、`ssh.sock` 文件或单独的 `authorized_keys`。客户端仍会验证网关主机指纹。首次发起连接时会自动生成主机私钥，可以在宿主机用 `docker-ssh-gateway fingerprint` 查看指纹。
 
-已有的 `serve --unix` 常驻实例仍可通过 `stdio --socket <绝对路径>` 显式连接。
+已有的 `serve --unix` 常驻实例仍可使用 `stdio` 连接，非默认路径可用 `stdio --socket <绝对路径>` 指定。
 
 ### TCP 监听与独立公钥认证
 
